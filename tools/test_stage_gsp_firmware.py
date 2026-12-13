@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import stage_gsp_firmware as stager
@@ -161,6 +163,64 @@ class StageGspFirmwareTests(unittest.TestCase):
 
             found = stager.locate_driver_store(None, repo_root=tmp)
             self.assertEqual(found, oem)
+
+    def test_check_nvucodes_accepts_a_valid_header_and_rejects_bad_ones(self) -> None:
+        header = b"NVUCODES" + struct.pack("<IIQ", 1, 2, 0x1122334455667788)
+        good = header + bytes(2 * 24)
+        self.assertEqual(stager.check_nvucodes(good), (2, 0x1122334455667788))
+        with self.assertRaises(ValueError):
+            stager.check_nvucodes(b"NOTUCODE" + good[8:])
+        with self.assertRaises(ValueError):
+            stager.check_nvucodes(header + bytes(24))  # second entry missing
+        with self.assertRaises(ValueError):
+            stager.check_nvucodes(b"NVUCODES" + struct.pack("<IIQ", 2, 2, 0) + bytes(48))
+
+    def _run_main_with_store(self, store: Path, out: Path, extra: list[str]) -> None:
+        archives = ({0x23: b"a", 0x17: b"b", 0x34: b"c", 0x39: b"d"}, {0x14: bytes(0x40), 0x27: b"e"})
+        with mock.patch.object(stager, "locate_driver_store", return_value=store), \
+                mock.patch.object(stager, "PeImage", return_value=None), \
+                mock.patch.object(stager, "find_gb202_hal_archives", return_value=archives), \
+                mock.patch.object(stager, "build_elf32_fmc", return_value=b"FMC"), \
+                mock.patch.object(stager, "build_nvfw_bootloader", return_value=b"BL"), \
+                mock.patch.object(sys, "argv", ["stage", "--out-dir", str(out), *extra]):
+            stager.main()
+
+    def test_bad_or_missing_ucodes_leaves_the_destination_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, out = Path(tmp) / "store", Path(tmp) / "out"
+            store.mkdir()
+            out.mkdir()
+            (store / "gsp_ga10x.bin").write_bytes(b"NEW-GSP")
+            (store / "nvlddmkm.sys").write_bytes(b"MZ")
+            old = {"gsp_ga10x.bin": b"OLD-GSP", "ucodes_ga10x.bin": b"OLD-UC"}
+            for name, data in old.items():
+                (out / name).write_bytes(data)
+
+            (store / "ucodes_ga10x.bin").write_bytes(b"NVUCODES" + struct.pack("<IIQ", 1, 9, 0))
+            with self.assertRaises(ValueError):  # entry table runs past the end
+                self._run_main_with_store(store, out, [])
+            (store / "ucodes_ga10x.bin").unlink()
+            with self.assertRaises(FileNotFoundError):
+                self._run_main_with_store(store, out, [])
+
+            self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(old))
+            for name, data in old.items():
+                self.assertEqual((out / name).read_bytes(), data)
+
+    def test_valid_ucodes_is_staged_with_the_other_three(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, out = Path(tmp) / "store", Path(tmp) / "out"
+            store.mkdir()
+            (store / "gsp_ga10x.bin").write_bytes(b"NEW-GSP")
+            (store / "nvlddmkm.sys").write_bytes(b"MZ")
+            uc = b"NVUCODES" + struct.pack("<IIQ", 1, 1, 7) + bytes(24)
+            (store / "ucodes_ga10x.bin").write_bytes(uc)
+            self._run_main_with_store(store, out, [])
+            self.assertEqual((out / "ucodes_ga10x.bin").read_bytes(), uc)
+            self.assertEqual((out / "gsp_ga10x.bin").read_bytes(), b"NEW-GSP")
+            self.assertEqual((out / "fmc_gb202.bin").read_bytes(), b"FMC")
+            self.assertEqual((out / "bootloader_gb202.bin").read_bytes(), b"BL")
+            self.assertFalse(any(p.name.endswith(".staging") for p in out.iterdir()))
 
 
 if __name__ == "__main__":

@@ -160,6 +160,8 @@ pub enum CeCopyStatus {
     Timeout = 2,
     /// The push buffer could not be set up (allocation, size).
     SetupFailed = 3,
+    /// An earlier kernel copy or fill on this channel timed out; the channel is no longer used.
+    Disabled = 4,
 }
 
 /// Per-WDDM-process hardware VASpace wrapping WDDM's 47-bit `PD2` under `PD4[0] -> PD3[0]`.
@@ -267,6 +269,9 @@ pub struct HwChannel {
     pub copy_pb_dma: Option<DmaAllocation>,
     /// Last semaphore value released by a kernel copy (`sem_dma + COPY_SEM_OFF`).
     pub copy_seq: u32,
+    /// Set after a kernel copy or fill timed out: the channel is not used for them any more (a
+    /// stopped channel would otherwise cost the full timeout on every later paging operation).
+    pub copy_disabled: bool,
 }
 
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
@@ -1961,7 +1966,6 @@ impl HwExecManager {
     /// # Safety
     /// `bar0` must be the adapter's mapped BAR0, and `src_va`/`dst_va` must be mapped for `len`
     /// bytes in the channel's address space (VidMm's paging window for a transfer).
-    #[inline(never)]
     pub unsafe fn ce_copy_and_wait(
         &mut self,
         bar0: &mut MappedBar0,
@@ -1972,6 +1976,56 @@ impl HwExecManager {
         timeout_us: u64,
     ) -> CeCopyStatus {
         use nv_win_core::gpu::ce_copy::{copy_words, encode_copy};
+        if len == 0 || copy_words(len) * 4 > 0x1000 {
+            return CeCopyStatus::SetupFailed;
+        }
+        unsafe {
+            self.ce_run_and_wait(bar0, ch_idx, timeout_us, |sem_va, seq, words| {
+                encode_copy(src_va, dst_va, len, sem_va, seq, words)
+            })
+        }
+    }
+
+    /// Fills `len` bytes at GPU VA `dst_va` (in channel `ch_idx`'s address space) with the 32-bit
+    /// `pattern` on the channel's copy engine and waits up to `timeout_us`. Used for
+    /// `DXGK_OPERATION_VIRTUAL_FILL`. Same rules as [`Self::ce_copy_and_wait`].
+    ///
+    /// # Safety
+    /// `bar0` must be the adapter's mapped BAR0, and `dst_va` must be mapped for `len` bytes in
+    /// the channel's address space (VidMm's paging window for a fill).
+    pub unsafe fn ce_fill_and_wait(
+        &mut self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        dst_va: u64,
+        len: u64,
+        pattern: u32,
+        timeout_us: u64,
+    ) -> CeCopyStatus {
+        use nv_win_core::gpu::ce_copy::{encode_fill, fill_words};
+        if len == 0 || (dst_va | len) & 3 != 0 || fill_words(len) * 4 > 0x1000 {
+            return CeCopyStatus::SetupFailed;
+        }
+        unsafe {
+            self.ce_run_and_wait(bar0, ch_idx, timeout_us, |sem_va, seq, words| {
+                encode_fill(dst_va, len, pattern, sem_va, seq, words)
+            })
+        }
+    }
+
+    /// Writes the push buffer produced by `encode(sem_va, seq, words)` into the copy channel's
+    /// kernel push-buffer page, submits it, and waits for the semaphore to reach `seq`.
+    ///
+    /// # Safety
+    /// See [`Self::ce_copy_and_wait`].
+    #[inline(never)]
+    unsafe fn ce_run_and_wait(
+        &mut self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        timeout_us: u64,
+        encode: impl FnOnce(u64, u32, &mut [u32]) -> Option<usize>,
+    ) -> CeCopyStatus {
         if ch_idx >= MAX_HW_CHANNELS {
             return CeCopyStatus::NoChannel;
         }
@@ -1980,9 +2034,9 @@ impl HwExecManager {
             if !ch.in_use || !ch.ready || ch.copy_handle == 0 || ch.sem_dma.is_none() {
                 return CeCopyStatus::NoChannel;
             }
-        }
-        if len == 0 || copy_words(len) * 4 > 0x1000 {
-            return CeCopyStatus::SetupFailed;
+            if ch.copy_disabled {
+                return CeCopyStatus::Disabled;
+            }
         }
         // The channel's KMD window starts 0x1_0000 below its fence push buffer.
         let pb_va = self.channels[ch_idx].fence_pb_va - 0x1_0000 + COPY_PB_VA_OFF;
@@ -2013,7 +2067,7 @@ impl HwExecManager {
             return CeCopyStatus::NoChannel;
         };
         let mut words = [0u32; 64];
-        let Some(n) = encode_copy(src_va, dst_va, len, sem_va, seq, &mut words) else {
+        let Some(n) = encode(sem_va, seq, &mut words) else {
             return CeCopyStatus::SetupFailed;
         };
         let pb_ptr = pb.as_mut_ptr().cast::<u32>();
@@ -2066,6 +2120,7 @@ impl HwExecManager {
         }
         let gp_get =
             unsafe { ptr::read_volatile(userd.as_ptr().add(USERD_GP_GET as usize).cast::<u32>()) };
+        ch.copy_disabled = true;
         klog::record(
             b"CeTout",
             u64::from(seq),
@@ -2475,6 +2530,7 @@ impl HwExecManager {
                 self.channels[i].sem_dma.take();
                 self.channels[i].copy_pb_dma.take();
                 self.channels[i].copy_seq = 0;
+                self.channels[i].copy_disabled = false;
                 self.channels[i].main_ctx_dma.take();
                 self.channels[i].patch_ctx_dma.take();
                 self.channels[i].num_siblings = 0;

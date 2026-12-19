@@ -5725,6 +5725,39 @@ fn flush_only_spends_a_token_after_admission_and_keeps_it_on_rebind() {
 }
 
 #[test]
+fn flush_of_a_root_no_context_uses_completes_without_a_command() {
+    with_adapter(|ctx| {
+        let mut owner = 0usize;
+        let token = from_mut(&mut owner) as usize;
+        let (mut c, _) = paging_owners(ctx, token);
+        let mut page = PagingBytes([0xcccccccc; 1024]);
+        let mut private = [0xa5; paging::PRIVATE_SIZE];
+        let mut q = build_args(&mut page, &mut private, &mut c, 12);
+        let bound = q.payload[1];
+        assert!(!ctx.wddm_state.flush_root_unbound(bound));
+        // Unknown process and a root no context references: nothing of
+        // ours can hold TLB state for it. Never a command, never an error.
+        for wrong in [0, token + 1] {
+            q.payload[1] = 0x7f000;
+            q.payload[2] = wrong as u64;
+            let before = q.p_dma_buffer;
+            assert_eq!(build_paging_callback(ctx, &mut q), 0);
+            assert_eq!(q.p_dma_buffer, before);
+            assert!(private.iter().all(|&v| v == 0xa5));
+            assert_eq!(page.0[0], 0xcccccccc);
+            assert_eq!(ctx.paging_batches.directories(), 0);
+        }
+        // The same unknown process with a root that is still in use stays
+        // a rejected request.
+        q.payload[1] = bound;
+        assert_eq!(
+            build_paging_callback(ctx, &mut q),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+    });
+}
+
+#[test]
 fn installed_directory_requires_coherent_readback_and_successful_release() {
     use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
     use nv_win_core::mmu::Aperture;

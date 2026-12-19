@@ -247,6 +247,32 @@ pub(super) unsafe fn flush(
     if system.policy.class != 0 || system.node_ordinal != nv_win_core::wddm_state::PAGING_NODE {
         return Err(NtStatus::INVALID_PARAMETER.raw());
     }
+    {
+        // VidMm bugchecks (0x10E, 0xB) on STATUS_INVALID_PARAMETER here.
+        // A root that no context references has no TLB state of ours:
+        // complete it without a command, as Windows issues these at boot.
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let state = &mut ctx.wddm_state;
+        let token = request.h_process as usize;
+        let end = request.end_virtual_address;
+        if state
+            .channel_flush(handle, token, request.start_virtual_address, end)
+            .is_none()
+        {
+            let root = request.root_segment_offset;
+            let unbound = state.flush_root_unbound(root);
+            klog::record(
+                b"TlbMiss",
+                u64::from(state.flush_miss(handle, token)),
+                u64::from(request.root_segment_id),
+                root,
+                u64::from(unbound),
+            );
+            if unbound {
+                return Ok(());
+            }
+        }
+    }
     unsafe {
         build_dma_with(ctx, arg, |ctx, id, packet, dma, private| {
             let _guard = ctx.state_lock.lock_raise_to_dpc();

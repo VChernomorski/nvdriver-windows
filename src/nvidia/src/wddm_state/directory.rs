@@ -152,4 +152,96 @@ impl WddmState {
             },
         })
     }
+
+    /// `FlushTlb` for a root that no live context references: none of
+    /// our channels can have walked it, so there is no GPU TLB state to
+    /// invalidate. Windows issues these at boot, before the process has
+    /// a context with a bound directory. A root that some context still
+    /// uses is never treated this way.
+    pub fn flush_root_unbound(&self, root: u64) -> bool {
+        root != 0
+            && !self.contexts.iter().any(|c| {
+                c.in_use
+                    && (c.root_pa == root || c.directory.is_some_and(|b| b.installed.pd2 == root))
+            })
+    }
+
+    /// Diagnostic for a `channel_flush` miss, in check order:
+    /// 1 unknown process, 2 no VA space, 3 VA space not a Blackwell
+    /// coherent root, 4 contexts disagree on the directory, 5 no context
+    /// of the process has an installed directory, 6 no system context
+    /// or a different one, 7 no system paging context, 8 paging context
+    /// without a directory, 9 paging context root changed, 0 no miss.
+    pub fn flush_miss(&self, system: u32, token: usize) -> u32 {
+        let Some(process) = self.process_owner(token) else {
+            return 1;
+        };
+        let Some(space) = self
+            .processes
+            .iter()
+            .find(|p| p.in_use && p.process_handle == process)
+        else {
+            return 2;
+        };
+        if space.arch != Architecture::Blackwell
+            || space.root_aperture != Aperture::SystemCoherent
+            || space.root_pdb_pa == 0
+        {
+            return 3;
+        }
+        if self.target_directory(token).is_none() {
+            let bound = self.contexts.iter().any(|c| {
+                c.in_use
+                    && c.root_pa == space.root_pdb_pa
+                    && c.directory.is_some()
+                    && self.device_owner(c.device_handle) == Some(process)
+            });
+            return if bound { 4 } else { 5 };
+        }
+        if self.system_context() != Some(system) {
+            return 6;
+        }
+        let Some(c) = self
+            .contexts
+            .iter()
+            .find(|c| c.in_use && c.handle == system && c.system && c.node_ordinal == PAGING_NODE)
+        else {
+            return 7;
+        };
+        let Some(b) = c.directory else {
+            return 8;
+        };
+        if c.root_pa != b.installed.pd2 {
+            return 9;
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_root_unbound_only_for_roots_no_context_uses() {
+        let mut s = WddmState::new();
+        assert!(!s.flush_root_unbound(0));
+        assert!(s.flush_root_unbound(0x20000));
+        let device = s.create_device(0).unwrap();
+        let context = s.create_context(device, PAGING_NODE, 1).unwrap();
+        assert!(s.flush_root_unbound(0x20000));
+        s.publish_context_root(context, 0x20000, 0x3000_0003)
+            .unwrap();
+        assert!(!s.flush_root_unbound(0x20000));
+        assert!(s.flush_root_unbound(0x21000));
+        s.withdraw_context_root(context);
+        assert!(s.flush_root_unbound(0x20000));
+    }
+
+    #[test]
+    fn flush_miss_reports_an_unknown_process_first() {
+        let s = WddmState::new();
+        assert_eq!(s.flush_miss(1, 0), 1);
+        assert_eq!(s.flush_miss(1, 0x1234), 1);
+    }
 }

@@ -223,5 +223,35 @@ class StageGspFirmwareTests(unittest.TestCase):
             self.assertFalse(any(p.name.endswith(".staging") for p in out.iterdir()))
 
 
+    def test_failed_later_replacement_restores_the_previous_set(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, out = Path(tmp) / "store", Path(tmp) / "out"
+            store.mkdir()
+            out.mkdir()
+            (store / "gsp_ga10x.bin").write_bytes(b"NEW-GSP")
+            (store / "nvlddmkm.sys").write_bytes(b"MZ")
+            uc = b"NVUCODES" + struct.pack("<IIQ", 1, 1, 7) + bytes(24)
+            (store / "ucodes_ga10x.bin").write_bytes(uc)
+            old = {"gsp_ga10x.bin": b"OLD-GSP", "fmc_gb202.bin": b"OLD-FMC", "ucodes_ga10x.bin": b"OLD-UC"}
+            for name, data in old.items():
+                (out / name).write_bytes(data)
+            real_replace = stager.os.replace
+
+            def locked(src, dst):
+                # The destination archive is open without delete sharing.
+                if Path(src).name == "ucodes_ga10x.bin.staging":
+                    raise PermissionError(13, "in use", str(dst))
+                return real_replace(src, dst)
+
+            with mock.patch.object(stager.os, "replace", side_effect=locked):
+                with self.assertRaises(PermissionError):
+                    self._run_main_with_store(store, out, [])
+            # The old set is back, the new bootloader had no predecessor and is gone,
+            # and no .staging or .bak file is left behind.
+            self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(old))
+            for name, data in old.items():
+                self.assertEqual((out / name).read_bytes(), data)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -322,6 +322,48 @@ def check_nvucodes(data: bytes) -> Tuple[int, int]:
     return count, build_hash
 
 
+def replace_as_set(temps: list[tuple[Path, Path]]) -> None:
+    """Move every `.staging` file onto its destination, or leave the old set in place.
+
+    `os.replace` swaps one file at a time. If a later swap fails (for example because Windows
+    holds the destination open without delete sharing), the files swapped so far would mix
+    builds. Each existing destination is therefore first moved aside as `.bak`; on any failure
+    the backups are restored, new files without a predecessor are removed, and the error is
+    raised again. The backups are deleted only after the whole set is in place.
+    """
+    moved: list[tuple[Path, Path | None]] = []
+    try:
+        for tmp, dst in temps:
+            bak = None
+            if dst.exists():
+                bak = dst.with_name(dst.name + ".bak")
+                os.replace(dst, bak)
+            moved.append((dst, bak))
+            os.replace(tmp, dst)
+    except OSError:
+        problems = []
+        for dst, bak in reversed(moved):
+            try:
+                if bak is not None:
+                    os.replace(bak, dst)
+                else:
+                    dst.unlink(missing_ok=True)
+            except OSError as undo:
+                problems.append(f"{dst}: {undo}")
+        for tmp, _ in temps:
+            tmp.unlink(missing_ok=True)
+        if problems:
+            print(
+                "ERROR: could not restore the previous files; check these by hand: "
+                + "; ".join(problems),
+                file=sys.stderr,
+            )
+        raise
+    for _, bak in moved:
+        if bak is not None:
+            bak.unlink(missing_ok=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--driver-store", help="Path to local DriverStore nv_dispi.inf_amd64_* folder")
@@ -407,8 +449,7 @@ def main() -> int:
         for tmp, _ in temps:
             tmp.unlink(missing_ok=True)
         raise
-    for tmp, dst in temps:
-        os.replace(tmp, dst)
+    replace_as_set(temps)
     staged = list(files)
 
     for p in staged:

@@ -184,7 +184,11 @@ def render(fmt: str, args: list[int], res: Resolver) -> str:
         if prec == "*":
             prec = str(nxt())
         v = nxt()
-        if length not in ("ll", "l", "z", "j", "t"):
+        # %s and %p carry 64-bit firmware addresses without a length modifier.
+        # Only integer conversions take the int width.
+        if conv in "spn":
+            pass
+        elif length not in ("ll", "l", "z", "j", "t"):
             v &= 0xFFFFFFFF
             if conv in "di" and v & 0x80000000:
                 v -= 1 << 32

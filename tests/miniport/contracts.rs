@@ -3066,6 +3066,45 @@ fn active_dma_requires_recovery_before_cleanup() {
 }
 
 #[test]
+fn adapter_reset_never_releases_a_stuck_paging_channel_or_works_without_gsp() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let arg = from_mut(ctx).cast();
+        // A hung client channel, but no GSP session to release it in.
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.context_handle = 0xc000_0002;
+        ch.node_ordinal = 0;
+        ch.submitted_fence.store(7, Ordering::Release);
+        ch.notified_fence.store(6, Ordering::Release);
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_from_timeout(arg) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert!(unsafe { &*ctx.hw_exec }.channels[0].in_use);
+        // A stuck paging channel always refuses, whatever else is hung.
+        let paging = unsafe { &mut (*ctx.hw_exec).channels[1] };
+        paging.in_use = true;
+        paging.context_handle = 0xc000_0001;
+        paging.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+        paging.submitted_fence.store(3, Ordering::Release);
+        paging.notified_fence.store(2, Ordering::Release);
+        let result = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        let (client, stuck) = {
+            let hw = unsafe { &*ctx.hw_exec };
+            (hw.channels[0].in_use, hw.channels[1].in_use)
+        };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(result, NtStatus::UNSUCCESSFUL.raw());
+        assert!(client && stuck);
+    })
+}
+
+#[test]
 fn adapter_requires_a_matching_release_from_each_sibling() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;

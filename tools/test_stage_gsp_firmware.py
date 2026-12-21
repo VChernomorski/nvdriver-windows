@@ -252,6 +252,34 @@ class StageGspFirmwareTests(unittest.TestCase):
             for name, data in old.items():
                 self.assertEqual((out / name).read_bytes(), data)
 
+    def test_failed_staging_write_leaves_no_partial_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, out = Path(tmp) / "store", Path(tmp) / "out"
+            store.mkdir()
+            out.mkdir()
+            (store / "gsp_ga10x.bin").write_bytes(b"NEW-GSP")
+            (store / "nvlddmkm.sys").write_bytes(b"MZ")
+            (store / "ucodes_ga10x.bin").write_bytes(b"NVUCODES" + struct.pack("<IIQ", 1, 1, 7) + bytes(24))
+            old = {"gsp_ga10x.bin": b"OLD-GSP", "fmc_gb202.bin": b"OLD-FMC"}
+            for name, data in old.items():
+                (out / name).write_bytes(data)
+            real_write = Path.write_bytes
+
+            def disk_full(path, data):
+                # The second staging file is created and partly written, then the disk is full.
+                if path.name.endswith(".staging") and any(p.name.endswith(".staging") for p in out.iterdir()):
+                    real_write(path, data[:1])
+                    raise OSError(28, "No space left on device", str(path))
+                return real_write(path, data)
+
+            with mock.patch.object(Path, "write_bytes", autospec=True, side_effect=disk_full):
+                with self.assertRaises(OSError) as err:
+                    self._run_main_with_store(store, out, [])
+            self.assertEqual(err.exception.errno, 28)
+            self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(old))
+            for name, data in old.items():
+                self.assertEqual((out / name).read_bytes(), data)
+
 
 if __name__ == "__main__":
     unittest.main()

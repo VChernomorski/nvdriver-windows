@@ -443,8 +443,9 @@ def main() -> int:
     try:
         for dst, raw in files.items():
             tmp = dst.with_name(dst.name + ".staging")
-            tmp.write_bytes(raw)
+            # Listed before writing, so a partly written file is removed too.
             temps.append((tmp, dst))
+            tmp.write_bytes(raw)
     except OSError:
         for tmp, _ in temps:
             tmp.unlink(missing_ok=True)

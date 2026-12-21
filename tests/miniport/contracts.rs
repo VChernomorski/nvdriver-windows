@@ -3105,6 +3105,29 @@ fn adapter_reset_never_releases_a_stuck_paging_channel_or_works_without_gsp() {
 }
 
 #[test]
+fn adapter_reset_releases_records_of_destroyed_contexts() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 3, 0x11, true);
+        assert!(ctx.tracking[0].begin_issue(ticket, 7, 10));
+        assert!(ctx.tracking[0].end_issue(ticket, false));
+        let arg = from_mut(ctx).cast();
+        // A live context's issued record still refuses the reset.
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_from_timeout(arg) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        // After DestroyContext withdrew it, its channel no longer exists.
+        ctx.tracking[0].withdraw(0x11);
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_from_timeout(arg) },
+            NtStatus::SUCCESS.raw()
+        );
+    })
+}
+
+#[test]
 fn adapter_requires_a_matching_release_from_each_sibling() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;

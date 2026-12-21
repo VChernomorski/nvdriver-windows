@@ -7657,7 +7657,15 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::UNSUCCESSFUL.raw();
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    if ctx.tracking.iter().any(scheduler::Tracking::unresolved_dma) {
+    // Records of destroyed contexts stay outstanding until retired, but
+    // their channels are gone; only a live context's record still owns
+    // GPU-visible work. Without this every TDR after the OS destroyed the
+    // hung contexts (dxcap -forcetdr) ends in bugcheck 0x116.
+    if ctx
+        .tracking
+        .iter()
+        .any(scheduler::Tracking::unresolved_live_dma)
+    {
         return NtStatus::UNSUCCESSFUL.raw();
     }
     // 14009fab0 consumes the entire deferred FIFO. No completion

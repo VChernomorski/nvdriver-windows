@@ -616,6 +616,18 @@ impl Tracking {
         })
     }
 
+    /// [`Self::unresolved_dma`] without the records of withdrawn
+    /// contexts. DestroyContext withdraws a context's records before it
+    /// releases the context's channel in GSP-RM, so such a record owns
+    /// no GPU-visible work once that channel is gone. A channel that
+    /// survives still shows its own pending DMA to the caller.
+    pub fn unresolved_live_dma(&self) -> bool {
+        (0..self.outstanding()).any(|off| {
+            let r = &self.records[self.slot(self.start.wrapping_add(off))];
+            !r.finished && r.channel != 0 && !r.withdrawn
+        })
+    }
+
     pub fn outstanding(&self) -> u32 {
         self.end.wrapping_sub(self.start)
     }
@@ -1073,6 +1085,27 @@ mod tests {
         assert_eq!(tracking_depth(32, 3, 3, true), 64);
         assert_eq!(tracking_depth(32, 2, 3, true), 32);
         assert_eq!(tracking_depth(128, 3, 3, true), 128);
+    }
+
+    #[test]
+    fn withdrawn_records_are_not_live_dma() {
+        let mut queue = Tracking::new();
+        let a = queue
+            .accept(SubmissionRecord::new(1, 10, 0x11, false))
+            .unwrap();
+        let b = queue
+            .accept(SubmissionRecord::new(2, 11, 0x22, false))
+            .unwrap();
+        for (ticket, channel) in [(a, 7), (b, 9)] {
+            assert!(queue.begin_issue(ticket, channel, 1));
+            assert!(queue.end_issue(ticket, false));
+        }
+        assert!(queue.unresolved_dma() && queue.unresolved_live_dma());
+        queue.withdraw(0x11);
+        assert!(queue.unresolved_dma() && queue.unresolved_live_dma());
+        queue.withdraw(0x22);
+        assert!(queue.unresolved_dma());
+        assert!(!queue.unresolved_live_dma());
     }
 
     #[test]

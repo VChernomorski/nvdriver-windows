@@ -7603,19 +7603,30 @@ unsafe fn recover_hung_channels(
         }
         retained_directories(paging_batches, &tracking[..])
     };
+    let mut all_released = true;
     for &h in &hung[..n] {
         let gsp = unsafe { &mut *gsp_session };
         unsafe { (*hw_exec).destroy_channel(Some(gsp), bar0_map, retained, h) };
-        let released = unsafe { &*hw_exec }
-            .channels
-            .iter()
-            .all(|ch| !(ch.in_use && ch.context_handle == h));
+        // destroy_channel clears the channel's fences before it asks GSP-RM
+        // to free it, so only a released channel proves the work stopped.
+        let released = !context_channel_allocated(unsafe { hw_exec.as_ref() }, h);
+        all_released &= released;
         klog::record(b"TdrRebld", u64::from(h), u64::from(released), 0, 0);
     }
     drop(unsafe { (*hw_exec).take_retired_queue() });
     let still = pending_channel_dma(unsafe { hw_exec.as_ref() }, None);
-    klog::record(b"TdrPost", u64::from(still), 0, 0, 0);
-    !still
+    klog::record(b"TdrPost", u64::from(still), u64::from(all_released), 0, 0);
+    all_released && !still
+}
+
+/// True while a channel of `context` is still allocated. A failed GSP-RM
+/// release leaves it allocated with its fences already cleared.
+fn context_channel_allocated(hw: Option<&HwExecManager>, context: u32) -> bool {
+    hw.is_some_and(|hw| {
+        hw.channels
+            .iter()
+            .any(|ch| ch.in_use && ch.context_handle == context)
+    })
 }
 
 /// PASSIVE_LEVEL. 1418878c0, 14196e950. Do not discard references
@@ -7657,14 +7668,15 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::UNSUCCESSFUL.raw();
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    // Records of destroyed contexts stay outstanding until retired, but
-    // their channels are gone; only a live context's record still owns
-    // GPU-visible work. Without this every TDR after the OS destroyed the
+    // Records of destroyed contexts stay outstanding until retired. Once
+    // their channel is released they own no GPU-visible work; a channel
+    // whose release failed keeps them live. Without this every TDR after the OS destroyed the
     // hung contexts (dxcap -forcetdr) ends in bugcheck 0x116.
+    let hw = unsafe { ctx.hw_exec.as_ref() };
     if ctx
         .tracking
         .iter()
-        .any(scheduler::Tracking::unresolved_live_dma)
+        .any(|t| t.unresolved_live_dma(|context| context_channel_allocated(hw, context)))
     {
         return NtStatus::UNSUCCESSFUL.raw();
     }

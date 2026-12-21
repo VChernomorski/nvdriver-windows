@@ -3085,7 +3085,10 @@ fn adapter_reset_never_releases_a_stuck_paging_channel_or_works_without_gsp() {
             NtStatus::UNSUCCESSFUL.raw()
         );
         assert!(unsafe { &*ctx.hw_exec }.channels[0].in_use);
-        // A stuck paging channel always refuses, whatever else is hung.
+        // A stuck paging channel always refuses, whatever else is hung,
+        // even with a GSP session to release channels in.
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
         let paging = unsafe { &mut (*ctx.hw_exec).channels[1] };
         paging.in_use = true;
         paging.context_handle = 0xc000_0001;
@@ -3097,10 +3100,47 @@ fn adapter_reset_never_releases_a_stuck_paging_channel_or_works_without_gsp() {
             let hw = unsafe { &*ctx.hw_exec };
             (hw.channels[0].in_use, hw.channels[1].in_use)
         };
+        unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
+        ctx.gsp_session = null_mut();
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
         assert_eq!(result, NtStatus::UNSUCCESSFUL.raw());
         assert!(client && stuck);
+    })
+}
+
+#[test]
+fn adapter_reset_refuses_when_a_hung_channel_is_not_released() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        // A hung client channel whose GSP-RM release cannot succeed here:
+        // destroy_channel clears its fences but leaves it allocated.
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.context_handle = 0xc000_0002;
+        ch.node_ordinal = 0;
+        ch.submitted_fence.store(7, Ordering::Release);
+        ch.notified_fence.store(6, Ordering::Release);
+        let result = unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) };
+        let (allocated, pending) = {
+            let hw = unsafe { &*ctx.hw_exec };
+            (
+                hw.channels[0].in_use,
+                hw.channels[0].submitted_fence.load(Ordering::Acquire)
+                    != hw.channels[0].notified_fence.load(Ordering::Acquire),
+            )
+        };
+        unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
+        ctx.gsp_session = null_mut();
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert!(allocated && !pending);
+        assert_eq!(result, NtStatus::UNSUCCESSFUL.raw());
     })
 }
 
@@ -3118,8 +3158,18 @@ fn adapter_reset_releases_records_of_destroyed_contexts() {
             unsafe { dxgk_ddi_reset_from_timeout(arg) },
             NtStatus::UNSUCCESSFUL.raw()
         );
-        // After DestroyContext withdrew it, its channel no longer exists.
         ctx.tracking[0].withdraw(0x11);
+        // Withdrawn, but its channel release failed: still refuses.
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.context_handle = 0x11;
+        let kept = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(kept, NtStatus::UNSUCCESSFUL.raw());
+        // After DestroyContext released its channel, the record is stale.
         assert_eq!(
             unsafe { dxgk_ddi_reset_from_timeout(arg) },
             NtStatus::SUCCESS.raw()

@@ -616,15 +616,15 @@ impl Tracking {
         })
     }
 
-    /// [`Self::unresolved_dma`] without the records of withdrawn
-    /// contexts. DestroyContext withdraws a context's records before it
-    /// releases the context's channel in GSP-RM, so such a record owns
-    /// no GPU-visible work once that channel is gone. A channel that
-    /// survives still shows its own pending DMA to the caller.
-    pub fn unresolved_live_dma(&self) -> bool {
+    /// [`Self::unresolved_dma`], but a withdrawn record only counts while
+    /// `allocated(context)` reports that its context still holds a
+    /// channel. DestroyContext withdraws a context's records before it
+    /// releases the context's channel in GSP-RM, so once that release
+    /// succeeded such a record owns no GPU-visible work.
+    pub fn unresolved_live_dma(&self, allocated: impl Fn(u32) -> bool) -> bool {
         (0..self.outstanding()).any(|off| {
             let r = &self.records[self.slot(self.start.wrapping_add(off))];
-            !r.finished && r.channel != 0 && !r.withdrawn
+            !r.finished && r.channel != 0 && (!r.withdrawn || allocated(r.context))
         })
     }
 
@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn withdrawn_records_are_not_live_dma() {
+    fn withdrawn_records_are_live_only_while_their_channel_is_allocated() {
         let mut queue = Tracking::new();
         let a = queue
             .accept(SubmissionRecord::new(1, 10, 0x11, false))
@@ -1100,12 +1100,15 @@ mod tests {
             assert!(queue.begin_issue(ticket, channel, 1));
             assert!(queue.end_issue(ticket, false));
         }
-        assert!(queue.unresolved_dma() && queue.unresolved_live_dma());
+        let released = |_| false;
+        assert!(queue.unresolved_dma() && queue.unresolved_live_dma(released));
         queue.withdraw(0x11);
-        assert!(queue.unresolved_dma() && queue.unresolved_live_dma());
+        assert!(queue.unresolved_dma() && queue.unresolved_live_dma(released));
         queue.withdraw(0x22);
         assert!(queue.unresolved_dma());
-        assert!(!queue.unresolved_live_dma());
+        assert!(!queue.unresolved_live_dma(released));
+        // A withdrawn context whose channel release failed stays live.
+        assert!(queue.unresolved_live_dma(|context| context == 0x22));
     }
 
     #[test]

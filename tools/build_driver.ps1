@@ -18,8 +18,9 @@
     Cert:\LocalMachine\My instead (the store the installer has always used); that certificate must
     already exist, because creating it there needs Administrator.
 
-    Installing the package still needs Administrator, for example
-    tools\install_driver.ps1 from an elevated PowerShell, which imports nvdriver_wddm_test.cer.
+    Installing the package still needs Administrator: run tools\install_driver.ps1 from an
+    elevated PowerShell with the same folder, which imports nvdriver_wddm_test.cer, for example
+    powershell -ExecutionPolicy Bypass -File tools\install_driver.ps1 -PackageDir ..\nvdriver-package
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\build_driver.ps1
@@ -62,4 +63,4 @@ $What = if ($SkipSign) { "unsigned" } else { "signed with the $CertStore test ce
 Write-Host "==> Packaging ($What)..." -ForegroundColor Cyan
 & $Packager @PackageArgs
 
-Write-Host "==> Done: $PackageDir. Install it from an elevated PowerShell." -ForegroundColor Green
+Write-Host "==> Done: $PackageDir. Install it from an elevated PowerShell with: tools\install_driver.ps1 -PackageDir `"$PackageDir`"" -ForegroundColor Green

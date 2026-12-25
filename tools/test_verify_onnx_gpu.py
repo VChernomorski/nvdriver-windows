@@ -68,5 +68,46 @@ class ArgumentTests(unittest.TestCase):
             self.assertIn("--runs must be at least 1", r.stderr)
 
 
+    def test_directml_runs_without_optional_adapter_flags(self) -> None:
+        """`verify_onnx_gpu.py --model m.onnx` (no --dxgi/--require/--dml-adapter) still tests DirectML."""
+        import contextlib
+        import io
+        import types
+        from unittest import mock
+
+        import numpy as np
+
+        class Inp:
+            name, shape = "x", [1, 4]
+
+        fake_ort = types.SimpleNamespace(
+            __version__="fake",
+            get_available_providers=lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
+            InferenceSession=lambda *a, **k: types.SimpleNamespace(get_inputs=lambda: [Inp()]),
+        )
+        out = np.ones((1, 4), np.float32)
+        seen = []
+
+        def run_ep(ort, model, providers, feed, runs):
+            seen.append(providers[0])
+            first = providers[0] if isinstance(providers[0], str) else providers[0][0]
+            return out, [first, "CPUExecutionProvider"], 1.0, 1.0, 1.0
+
+        adapters = [adapter(0x1002), adapter(0x10DE)]
+        for a in adapters:
+            a.Description, a.DeviceId = "fake", 0
+        argv = ["verify_onnx_gpu.py", "--model", "m.onnx", "--runs", "2"]
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "onnx": None}), mock.patch.object(
+            v, "dxgi_adapters", return_value=adapters
+        ), mock.patch.object(v, "run_ep", side_effect=run_ep), mock.patch.object(
+            v, "profile_placement", return_value=v.collections.Counter({"DmlExecutionProvider": 3})
+        ), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = v.main()
+        log = buf.getvalue()
+        self.assertIn("[DirectML] adapter 1", log, log)
+        self.assertIn(("DmlExecutionProvider", {"device_id": 1}), seen)
+        self.assertNotIn("no DXGI adapter list", log)
+        self.assertEqual(rc, 0, log)
+
 if __name__ == "__main__":
     unittest.main()

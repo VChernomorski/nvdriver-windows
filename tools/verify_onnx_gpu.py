@@ -183,13 +183,14 @@ def main():
         log(f"note: NVIDIA_TF32_OVERRIDE was {TF32_PREVIOUS!r}, forced to '0'", fh)
     log("NVIDIA_TF32_OVERRIDE=0 (FP32 CUDA math)", fh)
 
+    # Read the adapter list whenever it may be needed (DirectML picks its adapter from it);
+    # --dxgi only decides whether it is printed.
     adapters = None
     adapter_error = None
-    if args.dxgi or "DirectML" in args.require or args.dml_adapter is not None:
-        try:
-            adapters = dxgi_adapters()
-        except OSError as e:
-            adapter_error = str(e)
+    try:
+        adapters = dxgi_adapters()
+    except (OSError, AttributeError) as e:  # AttributeError: no ctypes.windll off Windows
+        adapter_error = str(e)
     if args.dxgi:
         log("[DXGI] adapters:", fh)
         if adapter_error:
@@ -235,6 +236,7 @@ def main():
                 log(f"[{name}] FAIL: {ep} is not available in this environment", fh)
                 failures += 1
             continue
+        checked += 1  # this GPU provider is present; any failure below is reported for it
         device_id = 0
         if name == "DirectML":
             if adapters is None:
@@ -250,7 +252,6 @@ def main():
             d = adapters[device_id]
             log(f"[{name}] adapter {device_id}: {d.Description}  VEN_{d.VendorId:04X} DEV_{d.DeviceId:04X}", fh)
         providers = [(ep, {"device_id": device_id}), "CPUExecutionProvider"]
-        checked += 1
         try:
             out, used, load_ms, mn, med = run_ep(ort, args.model, providers, feed, args.runs)
             placement = profile_placement(ort, args.model, providers, feed)

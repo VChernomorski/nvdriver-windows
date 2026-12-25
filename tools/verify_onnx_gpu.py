@@ -3,21 +3,36 @@
 Runs one ONNX model on the CPU as the reference and on the GPU execution providers available in
 this Python environment, and checks the GPU output against the CPU output (max_abs_err, cos_sim)
 plus the fastest and median of N timed runs. A provider that silently falls back to the CPU
-counts as a failure. onnxruntime-directml and onnxruntime-gpu cannot be installed in the same
-environment, so tools/verify_onnx_gpu.ps1 runs this script once in each of two venvs.
+counts as a failure, and so does a GPU session in which the GPU ran none of the model's nodes
+(node placement is read from an ONNX Runtime profile). onnxruntime-directml and onnxruntime-gpu
+cannot be installed in the same environment, so tools/verify_onnx_gpu.ps1 runs this script once
+in each of two venvs, with --require naming the GPU check each venv must run, and bounds each run
+with a timeout (AGENTS.md). Run directly, this script has no time limit of its own.
 
-Usage: python verify_onnx_gpu.py --model resnet50.onnx [--runs 20] [--dxgi] [--log out.txt]
+DirectML runs on the first NVIDIA (VEN_10DE) DXGI adapter unless --dml-adapter gives a DXGI
+adapter index; the chosen adapter is logged. CUDA math is forced to FP32 (NVIDIA_TF32_OVERRIDE=0).
+
+Usage: python verify_onnx_gpu.py --model resnet50.onnx [--runs 20] [--dxgi] [--require DirectML]
+       [--dml-adapter N] [--log out.txt]
 """
 
 import argparse
+import collections
 import ctypes
+import json
 import os
 import sys
+import tempfile
 import time
 
-os.environ.setdefault("NVIDIA_TF32_OVERRIDE", "0")  # FP32 math on the CUDA path, as in upstream's runs
+TF32_PREVIOUS = os.environ.get("NVIDIA_TF32_OVERRIDE")
+os.environ["NVIDIA_TF32_OVERRIDE"] = "0"  # FP32 math on the CUDA path, as in upstream's runs
 
 import numpy as np
+
+NVIDIA_VENDOR_ID = 0x10DE
+DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
+TARGETS = {"DirectML": "DmlExecutionProvider", "CUDA": "CUDAExecutionProvider"}
 
 
 def log(msg, fh):
@@ -76,6 +91,47 @@ def dxgi_adapters():
     return out
 
 
+def pick_dml_adapter(adapters, requested):
+    """DXGI adapter index for DirectML, or None: the requested index, else the first NVIDIA one.
+
+    DirectML's device_id is the adapter's position in DXGI enumeration order.
+    """
+    if requested is not None:
+        return requested if 0 <= requested < len(adapters) else None
+    for i, d in enumerate(adapters):
+        if d.VendorId == NVIDIA_VENDOR_ID and not d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE:
+            return i
+    return None
+
+
+def node_placement(events):
+    """Counts the profiled model nodes per execution provider (one count per node, not per run)."""
+    seen = {}
+    for ev in events:
+        if ev.get("cat") != "Node" or not ev.get("name", "").endswith("_kernel_time"):
+            continue
+        provider = ev.get("args", {}).get("provider")
+        if provider:
+            seen[ev["name"]] = provider
+    return collections.Counter(seen.values())
+
+
+def profile_placement(ort, model, providers, feed):
+    """Runs the model once in a profiled session and returns node counts per provider."""
+    with tempfile.TemporaryDirectory(prefix="onnx_gpu_prof_") as tmp:
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        so.enable_profiling = True
+        so.profile_file_prefix = os.path.join(tmp, "prof")
+        sess = ort.InferenceSession(model, sess_options=so, providers=providers)
+        sess.run(None, feed)
+        path = sess.end_profiling()
+        with open(path, encoding="utf-8") as f:
+            events = json.load(f)
+        del sess
+    return node_placement(events)
+
+
 def compare(ref, out):
     a = ref.astype(np.float64).ravel()
     b = out.astype(np.float64).ravel()
@@ -106,24 +162,46 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--runs", type=int, default=20)
     ap.add_argument("--dxgi", action="store_true", help="also list DXGI adapters")
+    ap.add_argument(
+        "--require",
+        action="append",
+        choices=sorted(TARGETS),
+        default=[],
+        help="GPU check that must run; a missing provider is a failure (repeatable)",
+    )
+    ap.add_argument("--dml-adapter", type=int, default=None, help="DXGI adapter index for DirectML")
     ap.add_argument("--log", default="")
     args = ap.parse_args()
+    if args.runs < 1:
+        ap.error("--runs must be at least 1")
+    if args.dml_adapter is not None and args.dml_adapter < 0:
+        ap.error("--dml-adapter must be 0 or more")
     fh = open(args.log, "a", encoding="utf-8") if args.log else None
     failures = 0
 
+    if TF32_PREVIOUS not in (None, "0"):
+        log(f"note: NVIDIA_TF32_OVERRIDE was {TF32_PREVIOUS!r}, forced to '0'", fh)
+    log("NVIDIA_TF32_OVERRIDE=0 (FP32 CUDA math)", fh)
+
+    adapters = None
+    adapter_error = None
+    if args.dxgi or "DirectML" in args.require or args.dml_adapter is not None:
+        try:
+            adapters = dxgi_adapters()
+        except OSError as e:
+            adapter_error = str(e)
     if args.dxgi:
         log("[DXGI] adapters:", fh)
-        try:
-            for d in dxgi_adapters():
-                log(
-                    f"  {d.Description}  VEN_{d.VendorId:04X} DEV_{d.DeviceId:04X}  "
-                    f"dedicated {d.DedicatedVideoMemory >> 20:,} MiB  shared {d.SharedSystemMemory >> 20:,} MiB  "
-                    f"flags 0x{d.Flags:x}",
-                    fh,
-                )
-        except OSError as e:
-            log(f"  FAIL: {e}", fh)
+        if adapter_error:
+            log(f"  FAIL: {adapter_error}", fh)
             failures += 1
+        for i, d in enumerate(adapters or []):
+            log(
+                f"  {i}: {d.Description}  VEN_{d.VendorId:04X} DEV_{d.DeviceId:04X}  "
+                f"dedicated {d.DedicatedVideoMemory >> 20:,} MiB  shared {d.SharedSystemMemory >> 20:,} MiB  "
+                f"flags 0x{d.Flags:x}",
+                fh,
+            )
 
     import onnxruntime as ort
 
@@ -150,21 +228,44 @@ def main():
     log(f"model {os.path.basename(args.model)}  nodes {nodes}  input {inp.name} {shape}", fh)
     log(f"[CPU]  min {cpu_min:.3f} ms  median {cpu_med:.3f} ms (reference)", fh)
 
-    targets = [
-        ("DirectML", "DmlExecutionProvider", [("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]),
-        ("CUDA", "CUDAExecutionProvider", [("CUDAExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]),
-    ]
-    for name, ep, providers in targets:
+    checked = 0
+    for name, ep in TARGETS.items():
         if ep not in avail:
+            if name in args.require:
+                log(f"[{name}] FAIL: {ep} is not available in this environment", fh)
+                failures += 1
             continue
+        device_id = 0
+        if name == "DirectML":
+            if adapters is None:
+                log(f"[{name}] FAIL: no DXGI adapter list ({adapter_error or 'not read'})", fh)
+                failures += 1
+                continue
+            device_id = pick_dml_adapter(adapters, args.dml_adapter)
+            if device_id is None:
+                want = f"index {args.dml_adapter}" if args.dml_adapter is not None else "an NVIDIA adapter"
+                log(f"[{name}] FAIL: DXGI has no {want}", fh)
+                failures += 1
+                continue
+            d = adapters[device_id]
+            log(f"[{name}] adapter {device_id}: {d.Description}  VEN_{d.VendorId:04X} DEV_{d.DeviceId:04X}", fh)
+        providers = [(ep, {"device_id": device_id}), "CPUExecutionProvider"]
+        checked += 1
         try:
             out, used, load_ms, mn, med = run_ep(ort, args.model, providers, feed, args.runs)
+            placement = profile_placement(ort, args.model, providers, feed)
         except Exception as e:  # noqa: BLE001
             log(f"[{name}] FAIL: {e}", fh)
             failures += 1
             continue
         if used[0] != ep:
             log(f"[{name}] FAIL: session fell back to {used}", fh)
+            failures += 1
+            continue
+        split = ", ".join(f"{p} {n}" for p, n in placement.most_common()) or "none"
+        log(f"[{name}] nodes per provider: {split}", fh)
+        if placement[ep] == 0:
+            log(f"[{name}] FAIL: {ep} ran none of the model's nodes", fh)
             failures += 1
             continue
         err, cos = compare(ref, out)
@@ -175,6 +276,9 @@ def main():
             f"max_abs_err {err:.6e}  cos_sim {cos:.8f}",
             fh,
         )
+    if checked == 0:
+        log("FAIL: no GPU check ran (no GPU execution provider in this environment)", fh)
+        failures += 1
     log(f"RESULT: {'PASS' if failures == 0 else f'{failures} FAILURE(S)'}", fh)
     return 1 if failures else 0
 

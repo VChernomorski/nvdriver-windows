@@ -162,6 +162,23 @@ impl State {
                     }
                 }
             }
+            // When every pending record was rejected before issue (no
+            // channel), the fence worker selects nothing and the outcome
+            // would carry the previous `fence` as the last aborted fence.
+            // dxgkrnl rejects that value (bugcheck 0x119, subtype 0xA,
+            // invalid aborted fence). Leave the records untouched and
+            // report the engine reset as unsupported, so the adapter-wide
+            // reset handles them.
+            if worker == Worker::Fence
+                && pending != 0
+                && (0..pending).all(|delta| {
+                    let seq = first.wrapping_add(delta as u32);
+                    records[seq as usize % depth].flags & REJECTED != 0
+                })
+            {
+                out.status = UNSUPPORTED;
+                return false;
+            }
             let mut chosen = self.last_sequence;
             let mut count = 0;
             for delta in 0..span {
@@ -298,6 +315,29 @@ mod tests {
             (0, 48, 0, 1, 0)
         );
         assert_eq!(r[1].flags, 0);
+    }
+    #[test]
+    fn fence_worker_refuses_when_every_pending_record_was_rejected() {
+        let (mut s, mut r, mut o) = fixture(0, 2);
+        for rec in &mut r[1..=2] {
+            rec.flags = REJECTED;
+            rec.issue_ticks = 0;
+        }
+        let before = s;
+        let snapshot = r;
+        let reject = |_| panic!("no record dispatch expected");
+        assert!(!s.reset(Worker::Fence, Policy::default(), &mut r, &mut o, reject));
+        assert_eq!((o.status, s), (UNSUPPORTED, before));
+        assert_eq!(o.dispatch_status(0, false), UNSUPPORTED);
+        assert!(r
+            .iter()
+            .zip(snapshot.iter())
+            .all(|(a, b)| a.flags == b.flags));
+        // One issued record among them keeps the existing behaviour.
+        r[2].flags = 0;
+        r[2].issue_ticks = 8;
+        assert!(s.reset(Worker::Fence, Policy::default(), &mut r, &mut o, |_| {}));
+        assert_eq!(o.status, 0);
     }
     #[test]
     fn preflight_must_finish_before_abort_mutations() {

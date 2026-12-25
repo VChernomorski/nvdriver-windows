@@ -5076,8 +5076,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let fine_tick = nv_win_core::scheduler::poll_tick::poller_can_sleep(timer_res);
     let mut qpc_freq: i64 = 0;
     unsafe { crate::nt::KeQueryPerformanceCounter(&mut qpc_freq) };
-    let mut last_progress_qpc: i64 = 0;
-    let mut seen_submit_seq: u32 = 0;
+    let mut burst = nv_win_core::scheduler::poll_tick::BurstWindow::new();
     let mut last_active_us: u64 = 0;
     let mut last_retire_us: u64 = 0;
     // Completion by interrupt: the thread waits instead of polling. The
@@ -5177,19 +5176,19 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             continue;
         }
         let now_qpc = unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) };
-        // Progress = a fence advanced or a new submission arrived. Queue occupancy is not
-        // progress: an item that waits for GPU space must not keep the window open.
-        let submit_seq = ctx.submit_seq.load(Ordering::Acquire);
-        if fences_advanced || submit_seq != seen_submit_seq {
-            seen_submit_seq = submit_seq;
-            last_progress_qpc = now_qpc;
-        }
-        let in_burst =
-            nv_win_core::scheduler::poll_tick::in_busy_window(now_qpc, last_progress_qpc, qpc_freq);
-        if recently_active && fine_tick && in_burst {
+        // Progress = a fence advanced or a new submission arrived (see `BurstWindow`).
+        let in_burst = burst.observe(
+            now_qpc,
+            qpc_freq,
+            fences_advanced,
+            ctx.submit_seq.load(Ordering::Acquire),
+        );
+        let step =
+            nv_win_core::scheduler::poll_tick::fine_step(recently_active, fine_tick, in_burst);
+        if step == nv_win_core::scheduler::poll_tick::PollStep::Spin {
             // Within the burst window: next pass right away.
             core::hint::spin_loop();
-        } else if recently_active && fine_tick {
+        } else if step == nv_win_core::scheduler::poll_tick::PollStep::SleepTick {
             // With the fine tick in effect, sleep one tick (<= 0.5 ms of completion latency)
             // instead of spinning: the spin deadline below only advances once per clock tick,
             // so each spin ran until the next tick and kept one CPU core fully busy. Within a

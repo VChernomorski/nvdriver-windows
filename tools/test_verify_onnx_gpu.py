@@ -109,5 +109,44 @@ class ArgumentTests(unittest.TestCase):
         self.assertNotIn("no DXGI adapter list", log)
         self.assertEqual(rc, 0, log)
 
+    def test_cpu_fallback_fails_without_a_profiled_session(self) -> None:
+        """A DirectML session that fell back to the CPU fails before a second, profiled session opens."""
+        import contextlib
+        import io
+        import types
+        from unittest import mock
+
+        import numpy as np
+
+        class Inp:
+            name, shape = "x", [1, 4]
+
+        fake_ort = types.SimpleNamespace(
+            __version__="fake",
+            get_available_providers=lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
+            InferenceSession=lambda *a, **k: types.SimpleNamespace(get_inputs=lambda: [Inp()]),
+        )
+        out = np.ones((1, 4), np.float32)
+
+        def run_ep(ort, model, providers, feed, runs):
+            return out, ["CPUExecutionProvider"], 1.0, 1.0, 1.0
+
+        adapters = [adapter(0x10DE)]
+        for a in adapters:
+            a.Description, a.DeviceId = "fake", 0
+        argv = ["verify_onnx_gpu.py", "--model", "m.onnx", "--runs", "2"]
+        profile = mock.Mock(return_value=v.collections.Counter())
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "onnx": None}), mock.patch.object(
+            v, "dxgi_adapters", return_value=adapters
+        ), mock.patch.object(v, "run_ep", side_effect=run_ep), mock.patch.object(
+            v, "profile_placement", profile
+        ), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = v.main()
+        log = buf.getvalue()
+        self.assertIn("[DirectML] FAIL: session fell back to", log, log)
+        profile.assert_not_called()
+        self.assertEqual(rc, 1, log)
+
+
 if __name__ == "__main__":
     unittest.main()

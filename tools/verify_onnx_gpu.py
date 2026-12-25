@@ -254,13 +254,19 @@ def main():
         providers = [(ep, {"device_id": device_id}), "CPUExecutionProvider"]
         try:
             out, used, load_ms, mn, med = run_ep(ort, args.model, providers, feed, args.runs)
-            placement = profile_placement(ort, args.model, providers, feed)
         except Exception as e:  # noqa: BLE001
             log(f"[{name}] FAIL: {e}", fh)
             failures += 1
             continue
+        # A session that fell back to the CPU gets no second, profiled session.
         if used[0] != ep:
             log(f"[{name}] FAIL: session fell back to {used}", fh)
+            failures += 1
+            continue
+        try:
+            placement = profile_placement(ort, args.model, providers, feed)
+        except Exception as e:  # noqa: BLE001
+            log(f"[{name}] FAIL: {e}", fh)
             failures += 1
             continue
         split = ", ".join(f"{p} {n}" for p, n in placement.most_common()) or "none"

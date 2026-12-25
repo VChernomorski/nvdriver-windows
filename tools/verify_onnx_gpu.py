@@ -83,9 +83,13 @@ def dxgi_adapters():
         if hr != 0:  # DXGI_ERROR_NOT_FOUND ends the list
             break
         d = DESC1()
-        method(adapter, 10, ctypes.POINTER(DESC1))(adapter, ctypes.byref(d))
-        out.append(d)
+        hr = method(adapter, 10, ctypes.POINTER(DESC1))(adapter, ctypes.byref(d))
         method(adapter, 2)(adapter)  # Release
+        if hr != 0:
+            # Skipping it would shift every later index, and DirectML's device_id is that index.
+            method(factory, 2)(factory)
+            raise OSError(f"IDXGIAdapter1::GetDesc1 failed for adapter {i}: 0x{hr & 0xFFFFFFFF:08x}")
+        out.append(d)
         i += 1
     method(factory, 2)(factory)
     return out

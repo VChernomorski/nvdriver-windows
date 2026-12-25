@@ -527,6 +527,8 @@ pub struct WddmAdapterContext {
     pub d3d_q: [PendingD3dSub; scheduler::DISPATCH_SLOTS],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
+    /// Counts submission DDI calls. The completion poller restarts its burst window when it changes.
+    pub submit_seq: AtomicU32,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
@@ -5075,6 +5077,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut qpc_freq: i64 = 0;
     unsafe { crate::nt::KeQueryPerformanceCounter(&mut qpc_freq) };
     let mut last_progress_qpc: i64 = 0;
+    let mut seen_submit_seq: u32 = 0;
     let mut last_active_us: u64 = 0;
     let mut last_retire_us: u64 = 0;
     // Completion by interrupt: the thread waits instead of polling. The
@@ -5174,19 +5177,25 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             continue;
         }
         let now_qpc = unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) };
-        if fences_advanced
-            || ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire)
-        {
+        // Progress = a fence advanced or a new submission arrived. Queue occupancy is not
+        // progress: an item that waits for GPU space must not keep the window open.
+        let submit_seq = ctx.submit_seq.load(Ordering::Acquire);
+        if fences_advanced || submit_seq != seen_submit_seq {
+            seen_submit_seq = submit_seq;
             last_progress_qpc = now_qpc;
         }
         let in_burst =
             nv_win_core::scheduler::poll_tick::in_busy_window(now_qpc, last_progress_qpc, qpc_freq);
-        if recently_active && fine_tick && !(any_pending && in_burst) {
+        if recently_active && fine_tick && in_burst {
+            // Within the burst window: next pass right away.
+            core::hint::spin_loop();
+        } else if recently_active && fine_tick {
             // With the fine tick in effect, sleep one tick (<= 0.5 ms of completion latency)
             // instead of spinning: the spin deadline below only advances once per clock tick,
             // so each spin ran until the next tick and kept one CPU core fully busy. Within a
-            // short window after the last completion or submission (a burst of dependent work)
-            // the poller keeps polling back to back instead, timed with the performance counter.
+            // short window after the last completion or submission (a burst of dependent work,
+            // including the gap between a completion and the submission that depends on it) the
+            // poller keeps polling back to back instead, timed with the performance counter.
             let interval: i64 = -1_000;
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
         } else if any_pending {
@@ -6727,6 +6736,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    ctx.submit_seq.fetch_add(1, Ordering::Release);
     let arg = unsafe { &*args };
     let fence_id = arg.submission_fence_id;
     let (ch, node_ord, physical, policy, original_device) = if arg.h_context.is_null() {
@@ -6927,6 +6937,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    ctx.submit_seq.fetch_add(1, Ordering::Release);
     let (mut ch, node_ord, physical, mut policy, original_device) = if arg.h_context.is_null() {
         (
             0,

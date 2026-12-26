@@ -2575,6 +2575,11 @@ impl GspRuntimeSession {
         if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2 {
             return self.query_ce_caps_v2(bar0, params);
         }
+        if cmd == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL {
+            // Caller-owned 0x0080 refcounting requires `(h_client, h_object)` via
+            // `set_cuda_limit_for_caller`; never forward untranslated 0x0080_1909 flat.
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         let target_obj = match cmd >> 16 {
             0x0073 => {
                 let total = nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES
@@ -2599,6 +2604,190 @@ impl GspRuntimeSession {
             cmd,
             params,
         )
+    }
+
+    /// Sends one single-chunk, input-only flat RM control (such as `0x0080_2009` or `0x0080_2004`),
+    /// distinguishing pre-publication errors (`NotPublished`) from post-publication outcomes
+    /// (`Published`) and accepting header-only `NV_OK` replies without parameter echo-back (`#253`).
+    #[inline(never)]
+    fn forward_input_only_control_staged(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &[u8],
+    ) -> Result<NvStatus, nv_win_core::gpu::cuda_limit::TransportFailure> {
+        use nv_win_core::gpu::cuda_limit::TransportFailure;
+        use nv_win_core::gpu::gsp_rpc::{
+            rpc_status, RmControlHeader, RM_CONTROL_HEADER_BYTES, RPC_MAX_LENGTH_620,
+        };
+        if !self.ready || client == 0 || object == 0 {
+            return Err(TransportFailure::NotPublished(NvStatus::NOT_SUPPORTED));
+        }
+        if let Some(status) = self.refusal() {
+            return Err(TransportFailure::NotPublished(status));
+        }
+        let total = RM_CONTROL_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or(TransportFailure::NotPublished(NvStatus::INVALID_ARGUMENT))?;
+        if total > self.wire_buf.len() || total > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES {
+            return Err(TransportFailure::NotPublished(NvStatus::INVALID_ARGUMENT));
+        }
+        let budget = self.control_deadline_us;
+        if budget != 0 && now_us() >= budget {
+            return Err(TransportFailure::NotPublished(NvStatus::TIMEOUT));
+        }
+        let req_hdr = RmControlHeader::request(client, object, cmd, params.len() as u32, 0);
+        let encoded_len = req_hdr
+            .encode(params, &mut self.wire_buf)
+            .map_err(|_| TransportFailure::NotPublished(NvStatus::INVALID_ARGUMENT))?;
+        let seq = self
+            .push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)
+            .map_err(TransportFailure::NotPublished)?;
+        let mut dl = now_us().saturating_add(500_000);
+        if budget != 0 {
+            dl = dl.min(budget);
+        }
+        while now_us() < dl {
+            let left = dl.saturating_sub(now_us());
+            match self
+                .recv_msg_620(bar0, left.min(25_000))
+                .map_err(TransportFailure::Published)?
+            {
+                Some(Msg620::Rpc(rpc, plen))
+                    if rpc.function == func::GSP_RM_CONTROL && rpc.sequence == seq =>
+                {
+                    self.health.answered();
+                    let start = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let data = self
+                        .scratch
+                        .get(start..start + plen)
+                        .ok_or(TransportFailure::Published(NvStatus::INVALID_DATA))?;
+                    let status = rpc_status(rpc.rpc_result, false);
+                    return RmControlHeader::finish_input_only(status, data)
+                        .map_err(|_| TransportFailure::Published(NvStatus::INVALID_DATA));
+                }
+                _ => {}
+            }
+            if let Some(status) = self.refusal() {
+                return Err(TransportFailure::Published(status));
+            }
+        }
+        Err(TransportFailure::Published(
+            self.wait_expired(func::GSP_RM_CONTROL, seq),
+        ))
+    }
+
+    /// `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`, 1 B):
+    /// host-refcounts `bCudaLimit` on the caller's own `NV01_DEVICE_0` (`0x0080`) object in
+    /// `rm_server`, checks `refusal()` before local completion, drains any queued teardown
+    /// disables, and translates `0 <-> 1` GPU-wide transitions into
+    /// `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_2009`) on
+    /// `(internal_client, internal_device)` (`kern_cuda_limit.c`, `#253`).
+    #[inline(never)]
+    pub fn set_cuda_limit_for_caller(
+        &mut self,
+        bar0: &mut MappedBar0,
+        rm_server: &mut RmServer,
+        h_client: u32,
+        h_object: u32,
+        params: &[u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::cuda_limit::TransportFailure;
+        use nv_win_core::rmapi::CudaLimitPlan;
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready || client == 0 || device == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if rm_server.has_pending_cuda_limit_disables() {
+            self.drain_cuda_limit_disables_live(bar0, rm_server);
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
+        }
+        let plan = match rm_server.cuda_limit_plan(h_client, h_object, params) {
+            Ok(plan) => plan,
+            Err(st) => return Ok(st),
+        };
+        match plan {
+            CudaLimitPlan::CompleteLocally(st) => Ok(st),
+            CudaLimitPlan::Forward {
+                object_index,
+                wire_cmd,
+                rollback,
+                was_confirmed_active,
+            } => {
+                let staged =
+                    self.forward_input_only_control_staged(bar0, client, device, wire_cmd, params);
+                rm_server.cuda_limit_reconcile(
+                    object_index,
+                    rollback,
+                    was_confirmed_active,
+                    staged,
+                );
+                staged.map_err(|err| match err {
+                    TransportFailure::NotPublished(st) | TransportFailure::Published(st) => st,
+                })
+            }
+        }
+    }
+
+    /// Issues a single `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`0x0080_2004`, 0 B)
+    /// RPC on `(internal_client, internal_device)` without borrowing `RmServer`, so kernel
+    /// callers can drop `state_lock` and run the GSP wait at `PASSIVE_LEVEL`.
+    #[inline(never)]
+    pub fn send_cuda_limit_disable_rpc(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Option<Result<NvStatus, nv_win_core::gpu::cuda_limit::TransportFailure>> {
+        use nv_win_core::gpu::cuda_limit::CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE;
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready || client == 0 || device == 0 || self.refusal().is_some() {
+            return None;
+        }
+        Some(self.forward_input_only_control_staged(
+            bar0,
+            client,
+            device,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            &[],
+        ))
+    }
+
+    /// Drains any queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`, 0 B) obligations
+    /// left by freed or exited caller `0x0080` devices (`#253`).
+    #[inline(never)]
+    pub fn drain_cuda_limit_disables_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        rm_server: &mut RmServer,
+    ) {
+        use nv_win_core::gpu::cuda_limit::CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE;
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready
+            || client == 0
+            || device == 0
+            || self.refusal().is_some()
+            || !rm_server.has_pending_cuda_limit_disables()
+        {
+            return;
+        }
+        rm_server.drain_cuda_limit_disables(client, device, |c, d| {
+            self.forward_input_only_control_staged(
+                bar0,
+                c,
+                d,
+                CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+                &[],
+            )
+        });
     }
 
     /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B):
@@ -3544,11 +3733,25 @@ impl GspRuntimeSession {
                             && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
-                            let vetted = self.vet_set_control(bar0, ch.cmd, params);
-                            let sent = vetted
-                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params));
-                            self.note_set_result(ch.cmd, &sent);
+                            let sent = if ch.cmd
+                                == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
+                            {
+                                self.set_cuda_limit_for_caller(
+                                    bar0,
+                                    rm_server,
+                                    ch.h_client,
+                                    ch.h_object,
+                                    params,
+                                )
+                            } else {
+                                nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
+                                let vetted = self.vet_set_control(bar0, ch.cmd, params);
+                                let sent = vetted.and_then(|()| {
+                                    self.forward_rm_control_live(bar0, ch.cmd, params)
+                                });
+                                self.note_set_result(ch.cmd, &sent);
+                                sent
+                            };
                             match sent {
                                 Ok(st) => {
                                     let st = if ch.cmd == 0x2080_1823 {
@@ -3581,7 +3784,11 @@ impl GspRuntimeSession {
             }
         }
         rm_server.set_recovery_action(self.recovery.action());
-        dispatch_escape_with_gsp(rm_server, identity, None, buf)
+        let res = dispatch_escape_with_gsp(rm_server, identity, None, buf);
+        if self.ready && rm_server.has_pending_cuda_limit_disables() {
+            self.drain_cuda_limit_disables_live(bar0, rm_server);
+        }
+        res
     }
 }
 

@@ -6217,3 +6217,428 @@ fn disp_common_0073_lazy_alloc_reuse_refusal_and_unresolved_paths() {
         assert_eq!(s.rpc_seq, 0);
     }
 }
+
+#[test]
+fn cuda_limit_control_translates_refcounts_and_disables_on_teardown() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{RmFree, Wire};
+    use nv_win_core::gpu::cuda_limit::{
+        CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+        CMD_PERF_CUDA_LIMIT_SET_CONTROL, NV_ERR_INVALID_REQUEST, NV_ERR_INVALID_STATE,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, unpack_message_620, RmControlHeader, RpcHeader, MSG_PAGE_BYTES,
+        NVDM_TYPE_RM_RPC, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let make_hdr = |escape_id: u32, size: usize| NvlEscapeHeader {
+        signature: NVL_ESC_SIGNATURE,
+        version: NVL_ESC_VERSION_1_2,
+        size: size as u32,
+        client_signature: NVL_ESC_CLIENT_SIGNATURE,
+        escape_id,
+        reserved0: [0; 3],
+        context_id: 0,
+        reserved1: [0; 3],
+    };
+
+    let push_ctrl_reply =
+        |f: &mut Fixture, slot: u32, seq: u32, cmd: u32, status: u32, params: &[u8]| {
+            let total = RM_CONTROL_HEADER_BYTES + params.len();
+            let mut body = std::vec![0u8; total];
+            let hdr = RmControlHeader {
+                client: 0xc1d0_0001,
+                object: 0x0080_0001,
+                cmd,
+                status,
+                params_size: params.len() as u32,
+                flags: 0,
+                metadata: [0, 0],
+            };
+            hdr.encode(params, &mut body).unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            f.page(slot).copy_from_slice(&page);
+        };
+
+    let alloc_client_device = |rm: &mut RmServer, pid: u64, dev_handle: u32| -> u32 {
+        let mut h_client = 0u32;
+        rm.with_caller_priv(pid, false, |srv| {
+            let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+            let hdr = make_hdr(esc_id::RM_ALLOC_NVOS21, buf.len());
+            hdr.encode(&mut buf[..NVL_ESC_HEADER_BYTES]).unwrap();
+            let alloc_root = RmAlloc21 {
+                h_root: 0,
+                h_parent: 0,
+                h_new: 0,
+                class: rm_class::NV01_ROOT_CLIENT,
+                params: 0,
+                status: 0,
+                _pad: 0,
+            };
+            alloc_root.encode(&mut buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+            srv.dispatch_nvl_escape(None, &mut buf).unwrap();
+            let root_out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+            assert_eq!(root_out.status, NvStatus::OK.0);
+            h_client = root_out.h_new;
+
+            let alloc_dev = RmAlloc21 {
+                h_root: h_client,
+                h_parent: h_client,
+                h_new: dev_handle,
+                class: rm_class::NV01_DEVICE_0,
+                params: 0,
+                status: 0,
+                _pad: 0,
+            };
+            alloc_dev.encode(&mut buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+            srv.dispatch_nvl_escape(None, &mut buf).unwrap();
+            let dev_out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+            assert_eq!(dev_out.status, NvStatus::OK.0);
+        });
+        h_client
+    };
+
+    // 1. Multi-caller per-device isolation + exited caller cleanup:
+    //    Caller A enables (0 -> 1 sends 0x0080_2009 [1], header-only NV_OK),
+    //    Caller B underflow returns NV_ERR_INVALID_REQUEST without affecting A,
+    //    Caller B enables locally (no duplicate RPC),
+    //    Caller A exits via release_process_client (keeps limit on for live B),
+    //    Caller B disables (last active caller -> sends 0x0080_2009 [0]).
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 1001, 0x0080_000a);
+        let client_b = alloc_client_device(&mut rm, 2002, 0x0080_000b);
+
+        // Caller-less forward_rm_control_live never forwards untranslated 0x0080_1909.
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut [1]),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.rpc_seq, 0);
+
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[0],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        // Invalid length and underflow fail locally.
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[]),
+            Ok(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Ok(NV_ERR_INVALID_REQUEST)
+        );
+        assert_eq!(s.rpc_seq, 0);
+
+        // Caller A enables (0 -> 1 sends 0x0080_2009 [1]) + nested enable (local).
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 1);
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 1);
+
+        // Caller B disabling before enabling returns NV_ERR_INVALID_REQUEST (isolated from A).
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[0]),
+            Ok(NV_ERR_INVALID_REQUEST)
+        );
+
+        // Caller B enables while A is active -> local NV_OK (no redundant 0x0080_2009).
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 1);
+
+        // Caller A exits without disabling -> frees A's device, B stays active, no disable queued.
+        assert!(rm.release_process_client(1001));
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(rm.has_active_cuda_limit());
+
+        // Caller B disables -> last active caller, so 0x0080_2009 [0] is sent!
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[0]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 2);
+        assert!(!rm.has_active_cuda_limit());
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        for (slot, want_val) in [(0u32, 1u8), (1u32, 0u8)] {
+            let off_q = s.queues.cmdq_entry(slot) as usize;
+            let (_, rpc, body) =
+                unpack_message_620(&mem[off_q..off_q + MSG_PAGE_BYTES], false).unwrap();
+            assert_eq!(rpc.function, func::GSP_RM_CONTROL);
+            let (req, req_params) = RmControlHeader::decode(body).unwrap();
+            assert_eq!(req.client, 0xc1d0_0001);
+            assert_eq!(req.object, 0x0080_0001);
+            assert_eq!(req.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL);
+            assert_eq!(req.params_size, 1);
+            assert_eq!(req_params, &[want_val]);
+        }
+    }
+
+    // 2. Exited solo caller queues 0x0080_2004, and failed/lost GPU rejects even nested
+    //    requests via refusal() before touching host refcount.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 3003, 0x0080_000a);
+
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            NV_ERR_INVALID_STATE.0,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 1);
+
+        // Fatal GPU refusal must reject a nested [1] or [0] before local completion.
+        s.health.set_fatal();
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(s.rpc_seq, 1);
+
+        // Restore healthy session and exit caller A -> queues 0x0080_2004 and drains cleanly.
+        s.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        assert!(rm.release_process_client(3003));
+        assert!(rm.has_pending_cuda_limit_disables());
+        s.drain_cuda_limit_disables_live(&mut f.bar, &mut rm);
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(!rm.has_active_cuda_limit());
+        assert_eq!(s.rpc_seq, 2);
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off1 = s.queues.cmdq_entry(1) as usize;
+        let (_, rpc1, body1) =
+            unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc1.function, func::GSP_RM_CONTROL);
+        let (req1, req1_params) = RmControlHeader::decode(body1).unwrap();
+        assert_eq!(req1.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE);
+        assert_eq!(req1.params_size, 0);
+        assert!(req1_params.is_empty());
+    }
+
+    // 3. Explicit dispatch_escape(RM_CONTROL_INLINE 0x0080_1909) + dispatch_escape(RM_FREE)
+    //    synchronously drains 0x0080_2004, and truncated reply marks desynced.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 4004, 0x0080_000a);
+
+        // Slot 0 (seq 0): truncated reply (< RM_CONTROL_HEADER_BYTES) -> INVALID_DATA + desynced.
+        {
+            let short = [0u8; 8];
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, short.len() as u32, 0, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &short, false, None).unwrap();
+            f.page(0).copy_from_slice(&page);
+        }
+        // Slot 1 (seq 1): RM_FREE drains 0x0080_2004 -> NV_OK.
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            NvStatus::OK.0,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        let mut ctrl_buf = [0u8; NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 1];
+        let ctrl_hdr = make_hdr(esc_id::RM_CONTROL_INLINE, ctrl_buf.len());
+        ctrl_hdr
+            .encode(&mut ctrl_buf[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        let ch = RmControlInlineHeader {
+            h_client: client_a,
+            h_object: 0x0080_000a,
+            cmd: CMD_PERF_CUDA_LIMIT_SET_CONTROL,
+            params_size: 1,
+            status: 0,
+        };
+        ch.encode(
+            &mut ctrl_buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        ctrl_buf[NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE] = 1;
+        unsafe { s.dispatch_escape(&mut f.bar, &mut rm, None, &mut ctrl_buf) }.unwrap();
+        let ch_out = RmControlInlineHeader::decode(
+            &ctrl_buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(ch_out.status, NvStatus::INVALID_DATA.0);
+        assert!(rm.has_active_cuda_limit());
+
+        // Freeing the device via RM_FREE synchronously drains 0x0080_2004.
+        let mut free_buf = [0u8; NVL_ESC_HEADER_BYTES + RmFree::SIZE];
+        let free_hdr = make_hdr(esc_id::RM_FREE, free_buf.len());
+        free_hdr
+            .encode(&mut free_buf[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        let rf = RmFree {
+            h_root: client_a,
+            h_parent: client_a,
+            h_object: 0x0080_000a,
+            status: 0,
+        };
+        rf.encode(&mut free_buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        unsafe { s.dispatch_escape(&mut f.bar, &mut rm, None, &mut free_buf) }.unwrap();
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(!rm.has_active_cuda_limit());
+        assert_eq!(s.rpc_seq, 2);
+    }
+
+    // 4. A desynced caller must never disable the shared firmware limit while another caller
+    //    holds it, and the split take -> send_cuda_limit_disable_rpc -> settle drain works
+    //    without borrowing RmServer across the RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 5001, 0x0080_000a);
+        let client_b = alloc_client_device(&mut rm, 5002, 0x0080_000b);
+
+        // Slot 0: A enable [1] succeeds.
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        // Slot 1: A disable [0] gets a truncated reply -> A becomes desynced with refcnt == 0.
+        let mut rpc_trunc = RpcHeader::request(func::GSP_RM_CONTROL, 16, 1, 0);
+        rpc_trunc.rpc_result = 0;
+        let mut page_trunc = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(
+            &mut page_trunc,
+            NVDM_TYPE_RM_RPC,
+            &rpc_trunc,
+            &[0u8; 16],
+            false,
+            None,
+        )
+        .unwrap();
+        f.page(1).copy_from_slice(&page_trunc);
+        // Slot 2: B enable [1] succeeds.
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        // Slot 3: B exit -> split 0x0080_2004 drain succeeds.
+        push_ctrl_reply(&mut f, 3, 3, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, 0, &[]);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Err(NvStatus::INVALID_DATA)
+        );
+        // B enables the limit -> confirmed active device count is now 1.
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 3);
+
+        // Desynced A sends another [0]: MUST complete locally without forwarding [0] to firmware,
+        // keeping B's firmware limit intact!
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 3);
+        assert!(rm.has_active_cuda_limit());
+
+        // Subsequent [0] from A now sees refcnt == 0 and returns INVALID_REQUEST locally.
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Ok(NV_ERR_INVALID_REQUEST)
+        );
+        assert_eq!(s.rpc_seq, 3);
+
+        // B exits -> queues 0x0080_2004; drain via the split take -> RPC -> settle protocol.
+        assert!(rm.release_process_client(5002));
+        assert!(rm.take_pending_cuda_limit_disable());
+        let rpc_res = s.send_cuda_limit_disable_rpc(&mut f.bar).unwrap();
+        rm.settle_pending_cuda_limit_disable(rpc_res);
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(!rm.has_active_cuda_limit());
+        assert_eq!(s.rpc_seq, 4);
+    }
+}

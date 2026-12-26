@@ -1078,6 +1078,18 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                     };
                     if let Some(st) = host_done {
                         st
+                    } else if req.cmd
+                        == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
+                    {
+                        match gsp.set_cuda_limit_for_caller(
+                            &mut bar0,
+                            rm_server,
+                            req.h_client,
+                            req.h_object,
+                            params_slice,
+                        ) {
+                            Ok(st) | Err(st) => st,
+                        }
                     } else {
                         nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
                         // The host range check applies to administrators as well (#204).
@@ -1457,23 +1469,41 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         // Field-scoped raw-pointer access avoids aliasing UB with concurrent
         // WDDM DDIs or other `\Device\NvAdmin` IOCTLs (issue #181).
         let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
-        let _gsp_guard =
-            crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
-        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-        let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
-        rm_server.set_recovery_action(if gsp_ptr.is_null() {
-            0
-        } else {
-            unsafe { (*gsp_ptr).recovery.action() }
-        });
-        if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
-            rm_server.dispatch_admin_enum_adapters(buf)
-        } else {
-            rm_server.with_caller_priv(process_exit::current_process(), caller_admin, |server| {
-                server.dispatch_admin_mode(identity, buf, mode)
-            })
+        let (r, needs_cuda_drain) = {
+            let _gsp_guard =
+                crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+            let _state_guard =
+                unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+            let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+            let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+            rm_server.set_recovery_action(if gsp_ptr.is_null() {
+                0
+            } else {
+                unsafe { (*gsp_ptr).recovery.action() }
+            });
+            if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
+                (rm_server.dispatch_admin_enum_adapters(buf), false)
+            } else {
+                let r = rm_server.with_caller_priv(
+                    process_exit::current_process(),
+                    caller_admin,
+                    |server| server.dispatch_admin_mode(identity, buf, mode),
+                );
+                let pending = rm_server.has_pending_cuda_limit_disables();
+                if pending {
+                    unsafe {
+                        (*ctx_ptr)
+                            .cuda_limit_disable_pending
+                            .store(true, Ordering::Release);
+                    }
+                }
+                (r, pending)
+            }
+        };
+        if needs_cuda_drain {
+            unsafe { crate::dxgk::drain_pending_cuda_limit_disables_with_retry(ctx_ptr) };
         }
+        r
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
         if srv_ptr.is_null() {

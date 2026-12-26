@@ -47,4 +47,5 @@ Key verified fields:
 From our alphabetical `PAGE_K` dump (`0x1461f2e10` / `0x1461f3f70`):
 - `+0x1a8` (slot 53): `DxgkDdiRender` (`0x141893500`, `PAGE_K`)
 - `+0x1b0` (slot 54): `DxgkDdiPresent` (`0x141890530`, `PAGE_K`)
-- `+0x3a0` (slot 116): `DxgkDdiPresentToHwQueue` (`0x14189b440`, `PAGE_K`)
+- `+0x3a0` (slot 116): [`DxgkDdiResetHwEngine`](wddm-hw-reset.md) (`0x14189b440`, `PAGE_K`)
+- `+0x488` (slot 145): `DxgkDdiPresentToHwQueue` (`0x14189ae30`, `PAGE_K`)

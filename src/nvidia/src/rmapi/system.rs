@@ -3,6 +3,7 @@
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
 use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::thermal_power::{is_valid_power_mw, EnergyAccumulator};
 use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
@@ -10,6 +11,10 @@ use crate::rmapi::client::{
 };
 use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
+use crate::rmapi::nvml_ctrl::{
+    try_read_prom_vbios_pwr_devices_into, try_read_prom_vbios_volt_devices_into,
+    try_read_prom_vbios_volt_policies_into, VbiosPwrDevices, VbiosVoltDevices, VbiosVoltPolicies,
+};
 use crate::rmapi::power_log::PowerLog;
 use crate::rmapi::server::Caller;
 use crate::rmapi::status;
@@ -82,6 +87,8 @@ pub struct GpuTable {
     clock_logs: [ClockLog; MAX_GPUS],
     /// Per-GPU board power readings since the last activation (0x2080a60b).
     power_logs: [PowerLog; MAX_GPUS],
+    /// Per-GPU board energy integrators feeding `GpuFacts::live_energy_mj` (`0x2080a613`).
+    energy_accumulators: [EnergyAccumulator; MAX_GPUS],
     /// Per-slot `bInitAttempted` / `initStatus` of the probed-GPU table (620.85.02 `gpu_mgr.c:2845-2864`):
     /// recorded when the first open attaches (initializes) the GPU, cleared when a GPU is added to the slot
     /// (`gpumgrRegisterGpuId`, `gpu_mgr.c:788`), and, as in stock, kept by the last close and by removal
@@ -90,6 +97,12 @@ pub struct GpuTable {
     init_status: [Option<NvStatus>; MAX_GPUS],
     /// Per-GPU utilisation readings since the last activation (`0x20802096`).
     util_logs: [UtilLog; MAX_GPUS],
+    /// Per-GPU VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) decoded during setup (`0x2080b205`).
+    volt_devices: [VbiosVoltDevices; MAX_GPUS],
+    /// Per-GPU VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) decoded during setup (`0x2080b209`).
+    volt_policies: [VbiosVoltPolicies; MAX_GPUS],
+    /// Per-GPU VBIOS Power Sensors Table 2.0 (`BIT 'P'` slot `0x28`) decoded during setup (`0x2080a610`).
+    pwr_devices: [VbiosPwrDevices; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -118,8 +131,12 @@ impl GpuTable {
         pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
         clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
         power_logs: [const { PowerLog::EMPTY }; MAX_GPUS],
+        energy_accumulators: [EnergyAccumulator::EMPTY; MAX_GPUS],
         init_status: [None; MAX_GPUS],
         util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
+        volt_devices: [VbiosVoltDevices::EMPTY; MAX_GPUS],
+        volt_policies: [VbiosVoltPolicies::EMPTY; MAX_GPUS],
+        pwr_devices: [VbiosPwrDevices::EMPTY; MAX_GPUS],
         imex_channels: 0,
         force_p2p: 0x11,
         props: SystemProps::new(),
@@ -142,9 +159,21 @@ impl GpuTable {
         for log in &mut self.power_logs {
             *log = PowerLog::EMPTY;
         }
+        for acc in &mut self.energy_accumulators {
+            acc.clear();
+        }
         self.init_status = [None; MAX_GPUS];
         for log in &mut self.util_logs {
             *log = UtilLog::EMPTY;
+        }
+        for devices in &mut self.volt_devices {
+            devices.reset();
+        }
+        for policies in &mut self.volt_policies {
+            policies.reset();
+        }
+        for devices in &mut self.pwr_devices {
+            devices.reset();
         }
         self.imex_channels = 0;
         self.force_p2p = 0x11;
@@ -165,8 +194,12 @@ impl GpuTable {
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
             power_logs: [const { PowerLog::EMPTY }; MAX_GPUS],
+            energy_accumulators: [EnergyAccumulator::EMPTY; MAX_GPUS],
             init_status: [None; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
+            volt_devices: [VbiosVoltDevices::EMPTY; MAX_GPUS],
+            volt_policies: [VbiosVoltPolicies::EMPTY; MAX_GPUS],
+            pwr_devices: [VbiosPwrDevices::EMPTY; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -202,8 +235,12 @@ impl GpuTable {
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
         self.power_logs[slot].clear();
+        self.energy_accumulators[slot].clear();
         self.init_status[slot] = None;
         self.util_logs[slot].clear();
+        self.volt_devices[slot].reset();
+        self.volt_policies[slot].reset();
+        self.pwr_devices[slot].reset();
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -232,7 +269,11 @@ impl GpuTable {
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
         self.power_logs[slot].clear();
+        self.energy_accumulators[slot].clear();
         self.util_logs[slot].clear();
+        self.volt_devices[slot].reset();
+        self.volt_policies[slot].reset();
+        self.pwr_devices[slot].reset();
         let position = self
             .order
             .iter()
@@ -327,20 +368,21 @@ impl GpuTable {
         }
         Some(handle)
     }
+    fn translating_iommu_flag(&self, gpu_id: u32) -> Option<bool> {
+        self.slot_of_gpu(gpu_id)
+            .map(|slot| self.translating_iommu[slot])
+    }
     pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
-        self.gpus
-            .iter()
-            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
-            .is_some_and(|slot| self.translating_iommu[slot])
+        self.translating_iommu_flag(gpu_id).unwrap_or(false)
     }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
-    /// `gpu_b` (`force_p2p` enabled, both chips have the mailbox it goes through, and neither
-    /// GPU sits behind a translating IOMMU).
+    /// `gpu_b` (`force_p2p` enabled, both GPUs registered, both chips have the mailbox it
+    /// goes through, and neither GPU sits behind a translating IOMMU).
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            && self.translating_iommu_flag(gpu_a) == Some(false)
+            && self.translating_iommu_flag(gpu_b) == Some(false)
             && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
-            && !self.has_translating_iommu(gpu_a)
-            && !self.has_translating_iommu(gpu_b)
     }
 }
 
@@ -499,7 +541,9 @@ impl GpuTable {
             return None;
         }
         gpu.attached = None;
-        Some(gpu.card.gpu_id)
+        let gpu_id = gpu.card.gpu_id;
+        self.stop_board_power(gpu_id);
+        Some(gpu_id)
     }
     /// GPU id of the attached GPU with this device instance.
     pub fn attached_device(&self, instance: u32) -> Option<u32> {
@@ -552,6 +596,8 @@ impl GpuTable {
         };
         let dst = &mut self.pbl_entries[slot];
         dst.status = entries.status;
+        dst.confirmed_absent = entries.confirmed_absent;
+        dst.carve_unverified = entries.carve_unverified;
         dst.count = entries.count;
         let mut i = 0usize;
         while i < INFOROM_PBL_MAX_ENTRIES {
@@ -574,6 +620,88 @@ impl GpuTable {
         self.slot_of_gpu(gpu_id)
             .map_or(PblEntries::NOT_READ, |slot| self.pbl_entries[slot].status)
     }
+    /// True when `gpu_id`'s retired-page state is verified safe for VRAM carving: either a valid
+    /// `PBL` object was applied (`status == OK`) or the activation scan cleanly confirmed no `PBL`
+    /// exists on this board.
+    pub fn pbl_carve_verified(&self, gpu_id: u32) -> bool {
+        self.slot_of_gpu(gpu_id)
+            .is_some_and(|slot| self.pbl_entries[slot].is_carve_verified())
+    }
+    /// Reconciles `carve_unverified` on a retained `OK` `PBL` list on reactivation without
+    /// dropping or altering retired pages (`SD-111`):
+    /// - a clean `OK` scan verifying the exact same retired-page exclusions clears
+    ///   `carve_unverified`;
+    /// - a failed reactivation scan (`latest.status != NvStatus::OK`), a fallback `OK` scan
+    ///   (`latest.carve_unverified`), or a conflicting `OK` retired-page list sets
+    ///   `carve_unverified = true` (revoking carve eligibility).
+    pub fn reconcile_retained_pbl_carve(&mut self, gpu_id: u32, latest: &PblEntries) {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return;
+        };
+        let dst = &mut self.pbl_entries[slot];
+        if dst.status != NvStatus::OK {
+            return;
+        }
+        dst.carve_unverified = latest.status != NvStatus::OK
+            || latest.carve_unverified
+            || !dst.same_retired_pages(latest);
+    }
+    /// Decodes VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) into the per-GPU slot
+    /// for `gpu_id`, failing closed and clearing the slot on any read or format error.
+    pub fn refresh_volt_devices(
+        &mut self,
+        gpu_id: u32,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        try_read_prom_vbios_volt_devices_into(pri, try_rd32, &mut self.volt_devices[slot])
+    }
+    /// The decoded VBIOS Voltage Device Table 1.0 of `gpu_id`, or `None` when none is loaded.
+    pub fn volt_devices(&self, gpu_id: u32) -> Option<&VbiosVoltDevices> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        (self.volt_devices[slot].obj_mask != 0).then_some(&self.volt_devices[slot])
+    }
+    /// Decodes VBIOS Power Sensors Table 2.0 (`BIT 'P'` slot `0x28`) into the per-GPU slot
+    /// for `gpu_id`, failing closed and clearing the slot on any read or format error.
+    pub fn refresh_pwr_devices(
+        &mut self,
+        gpu_id: u32,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        try_read_prom_vbios_pwr_devices_into(try_rd32, pri, &mut self.pwr_devices[slot])
+    }
+    /// The decoded VBIOS Power Sensors Table 2.0 of `gpu_id`, or `None` when none is loaded.
+    pub fn pwr_devices(&self, gpu_id: u32) -> Option<&VbiosPwrDevices> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        self.pwr_devices[slot]
+            .is_valid()
+            .then_some(&self.pwr_devices[slot])
+    }
+    /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) into the per-GPU slot
+    /// for `gpu_id`, failing closed and clearing the slot on any read or format error.
+    pub fn refresh_volt_policies(
+        &mut self,
+        gpu_id: u32,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        try_read_prom_vbios_volt_policies_into(pri, try_rd32, &mut self.volt_policies[slot])
+    }
+    /// The decoded VBIOS Voltage Policy Table 1.0 of `gpu_id`, or `None` when none is loaded.
+    pub fn volt_policies(&self, gpu_id: u32) -> Option<&VbiosVoltPolicies> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        (self.volt_policies[slot].obj_mask != 0).then_some(&self.volt_policies[slot])
+    }
     pub fn clock_log(&self, gpu_id: u32) -> Option<&ClockLog> {
         Some(&self.clock_logs[self.slot_of_gpu(gpu_id)?])
     }
@@ -587,6 +715,76 @@ impl GpuTable {
     pub fn power_log_mut(&mut self, gpu_id: u32) -> Option<&mut PowerLog> {
         let slot = self.slot_of_gpu(gpu_id)?;
         Some(&mut self.power_logs[slot])
+    }
+    /// Starts a fresh board-power sampling session for `gpu_id`: clears the sample ring and
+    /// cumulative energy counter, seeds the trapezoidal [`EnergyAccumulator`] with an optional
+    /// initial reading at `now_ns`, updates `GpuFacts::live_power_mw`, and logs the sample into
+    /// the board-power ring on physical GPUs.
+    #[inline(never)]
+    pub fn start_board_power(&mut self, gpu_id: u32, now_ns: u64, power_mw: Option<u32>) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut()) else {
+            return false;
+        };
+        let valid = power_mw.filter(|&mw| is_valid_power_mw(mw));
+        self.power_logs[slot].clear();
+        self.energy_accumulators[slot] = EnergyAccumulator::new(now_ns, valid);
+        facts.live_energy_mj = 0;
+        facts.live_power_mw = valid.unwrap_or(0);
+        if let Some(mw) = valid.filter(|_| facts.is_physical()) {
+            self.power_logs[slot].note(now_ns, mw);
+        }
+        true
+    }
+    /// Integrates elapsed startup time at the initial board-power reading before periodic ticks.
+    #[inline(never)]
+    pub fn record_board_power_startup_interval(&mut self, gpu_id: u32, now_ns: u64) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut()) else {
+            return false;
+        };
+        let added = self.energy_accumulators[slot].record_startup_interval(now_ns);
+        facts.live_energy_mj = facts.live_energy_mj.saturating_add(added);
+        true
+    }
+    /// Records one board-power telemetry sample at `now_ns`, updating `GpuFacts::live_power_mw`,
+    /// integrating valid readings into `GpuFacts::live_energy_mj`, and appending valid physical
+    /// readings to the `0x2080a60b` ring buffer.
+    #[inline(never)]
+    pub fn record_board_power(&mut self, gpu_id: u32, now_ns: u64, power_mw: Option<u32>) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut()) else {
+            return false;
+        };
+        let valid = power_mw.filter(|&mw| is_valid_power_mw(mw));
+        facts.live_power_mw = valid.unwrap_or(0);
+        let added = self.energy_accumulators[slot].record(now_ns, valid);
+        facts.live_energy_mj = facts.live_energy_mj.saturating_add(added);
+        if let Some(mw) = valid.filter(|_| facts.is_physical()) {
+            self.power_logs[slot].note(now_ns, mw);
+        }
+        true
+    }
+    /// Tears down board-power sampling for `gpu_id`, clearing the energy accumulator, sample ring,
+    /// live power reading, and cumulative energy counter.
+    #[inline(never)]
+    pub fn stop_board_power(&mut self, gpu_id: u32) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        self.energy_accumulators[slot].clear();
+        self.power_logs[slot].clear();
+        if let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut()) {
+            facts.live_power_mw = 0;
+            facts.live_energy_mj = 0;
+        }
+        true
     }
     pub fn util_log(&self, gpu_id: u32) -> Option<&UtilLog> {
         Some(&self.util_logs[self.slot_of_gpu(gpu_id)?])
@@ -1655,5 +1853,62 @@ mod tests {
         let gpu_id = table.gpu_id_of_minor(0).expect("probed minor 0");
         assert_eq!(gpu_id, 0x0400);
         assert_eq!(table.instance_gen(gpu_id), Some(1));
+    }
+
+    #[test]
+    fn pbl_carve_verified_and_reconcile_retained_pbl_carve() {
+        extern crate std;
+        let mut table = std::boxed::Box::new(GpuTable::EMPTY);
+        assert_eq!(
+            table.add(Gpu {
+                card: card(0x05, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            }),
+            Ok(0)
+        );
+        let gpu_id = table.gpu_id_of_minor(0).expect("probed minor 0");
+        assert!(!table.pbl_carve_verified(gpu_id));
+
+        // Confirmed absence (status == NOT_READ, count == 0, confirmed_absent == true) verifies carve.
+        let mut absent = PblEntries::EMPTY;
+        absent.confirmed_absent = true;
+        table.set_pbl_entries(gpu_id, &absent);
+        assert!(table.pbl_carve_verified(gpu_id));
+
+        // Fallback OK recovery retains retired pages while leaving carve unverified.
+        let mut fallback = PblEntries::EMPTY;
+        fallback.status = NvStatus::OK;
+        fallback.carve_unverified = true;
+        fallback.count = 1;
+        fallback.ecc_on[0] = 0x1234;
+        fallback.ecc_off[0] = 0x5678;
+        table.set_pbl_entries(gpu_id, &fallback);
+        assert!(!table.pbl_carve_verified(gpu_id));
+        assert_eq!(table.pbl_entries(gpu_id).map(|p| p.count), Some(1));
+
+        // A clean identical reactivation scan clears carve_unverified without altering pages.
+        let mut clean_same = fallback;
+        clean_same.carve_unverified = false;
+        table.reconcile_retained_pbl_carve(gpu_id, &clean_same);
+        assert!(table.pbl_carve_verified(gpu_id));
+
+        // A conflicting OK list revokes carve eligibility while preserving retained pages.
+        let mut conflicting = clean_same;
+        conflicting.ecc_on[0] = 0x9999;
+        table.reconcile_retained_pbl_carve(gpu_id, &conflicting);
+        assert!(!table.pbl_carve_verified(gpu_id));
+        assert_eq!(table.pbl_entries(gpu_id).map(|p| p.ecc_on[0]), Some(0x1234));
+
+        // Re-verify cleanly, then ensure a failed reactivation scan revokes carve eligibility.
+        table.reconcile_retained_pbl_carve(gpu_id, &clean_same);
+        assert!(table.pbl_carve_verified(gpu_id));
+        let failed = PblEntries::EMPTY;
+        table.reconcile_retained_pbl_carve(gpu_id, &failed);
+        assert!(!table.pbl_carve_verified(gpu_id));
+        assert_eq!(table.pbl_entries(gpu_id).map(|p| p.count), Some(1));
     }
 }

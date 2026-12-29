@@ -5,6 +5,7 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation wire codecs for
 //! Turing–Blackwell (`GB202` RTX 5090)–Rubin.
 
+use crate::le::idx::{copy as copy_slice, zero as zero_slice};
 use nv_win_abi::NvStatus;
 
 #[path = "gsp_init.rs"]
@@ -252,7 +253,7 @@ impl RmControlHeader {
         {
             field.copy_from_slice(&value.to_le_bytes());
         }
-        out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
+        copy_slice(&mut out[RM_CONTROL_HEADER_BYTES..total], params);
         Ok(total)
     }
 
@@ -300,7 +301,7 @@ impl RmControlHeader {
             let data = body[RM_CONTROL_HEADER_BYTES..]
                 .get(..out.len())
                 .ok_or(Error::BufferTooSmall)?;
-            out.copy_from_slice(data);
+            copy_slice(out, data);
         }
         Ok(NvStatus(result.status))
     }
@@ -794,7 +795,7 @@ impl GmcApiHeader {
         out[0x04..0x08].copy_from_slice(&self.size.to_le_bytes());
         out[0x08..0x10].copy_from_slice(&self.sequence.to_le_bytes());
         out[0x10..0x14].copy_from_slice(&self.param.to_le_bytes());
-        out[0x14..GMCAPI_HEADER_BYTES].fill(0);
+        crate::le::idx::zero(&mut out[0x14..GMCAPI_HEADER_BYTES]);
         Ok(())
     }
 
@@ -935,7 +936,7 @@ pub fn pack_message_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    frame[..hdr_bytes].fill(0);
+    crate::le::idx::zero(&mut frame[..hdr_bytes]);
     frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
     frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
     frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
@@ -949,7 +950,7 @@ pub fn pack_message_620(
         frame[0x10..0x14].copy_from_slice(&(rpc_len as u32).to_le_bytes());
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
-    frame[hdr_bytes + RPC_HEADER_BYTES..total].copy_from_slice(payload);
+    copy_slice(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
     Ok((total, elem_count))
 }
 
@@ -989,7 +990,7 @@ pub fn pack_gmcapi_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    frame[..MSG_ELEM_HDR_620_NO_ENC].fill(0);
+    crate::le::idx::zero(&mut frame[..MSG_ELEM_HDR_620_NO_ENC]);
     frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
     frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
     frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
@@ -1104,18 +1105,6 @@ impl QueueRing {
                 self.read_ptr = self.read_ptr.wrapping_add(elem_pages);
             }
         }
-    }
-}
-
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-fn copy_slice(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(s);
     }
 }
 

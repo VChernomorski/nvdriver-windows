@@ -11,7 +11,7 @@ use crate::inventory;
 use crate::mmu::Aperture;
 use crate::resources;
 use crate::rmapi::cache::{self, ControlCache, SYSTEM_INSTANCE};
-use crate::rmapi::channel::{self, Engine, NoEngine};
+use crate::rmapi::channel::{self, Engine, NoEngine, PageDir};
 use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites};
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
@@ -119,8 +119,8 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
     0x2_14f8, // fuse id 0xff00001e (NVS)
     0x2_2400, // bit 16: Quadro (`_nv031116rm`)
     0x2_1ed4, // Titan fuse of GV100 (`_nv031107rm`)
-    0x2_1610, // fuse id 0xff000026 of GV100 (`_nv046437rm`, NVENC capabilities)
-    0x2_2408, // NVENC strap bits of GV100 (`_nv031121rm`)
+    0x2_1610, // fuse id 0xff000026 (`_nv046437rm`, NVENC capabilities on Maxwell/Pascal/GV100)
+    0x2_2408, // NVENC strap bits (`_nv031120rm` Pascal / `_nv031121rm` GV100)
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
@@ -128,8 +128,9 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
 pub const ATTACH_TEMPERATURE: usize = 29;
 /// The first of the `FbGeometry::REGISTERS`, which end before [`ATTACH_VGX_FUSE`].
 pub const ATTACH_FB: usize = 30;
-/// Optional VGX branding fuse, the first of the four branding registers. Only Maxwell, Pascal and GV100 read them, and
-/// only GV100 the last one and the two words from [`ATTACH_NVENC`] on.
+/// Optional VGX branding fuse, the first of the four branding registers. Maxwell, Pascal and GV100 read the first
+/// three, GV100 also reads the Titan fuse (`44`), pre-GSP NVENC chips read [`ATTACH_NVENC`] (`0x21610`), and
+/// Pascal/GV100 also read `0x22408`.
 pub const ATTACH_VGX_FUSE: usize = 41;
 pub const ATTACH_NVENC: usize = 45;
 
@@ -973,6 +974,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|major| major >= 620)
     }
 
+    /// The issuing file's negotiated or hinted release, then its registered
+    /// target's. Without either record, return `None` even if the host
+    /// advertises a newer release.
+    pub fn explicit_major_for(&self, file_owner: u64, caller_owner: u64) -> Option<u32> {
+        self.caller_negotiated_major(file_owner, caller_owner, 0, None)
+    }
+
     pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
         self.userspace_from_r620_for_caller(file_owner, caller_owner, 0, None)
     }
@@ -1418,8 +1426,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if cmd == 0x2080_0123 && params.len() == 16 {
-            // NV2080_CTRL_CMD_GPU_GET_ENGINES: { u32 engineCount; u32 pad; NvP64 engineList; }
+        if matches!(cmd, 0x80_0201 | 0x2080_0123) && params.len() == 16 {
+            // GET_CLASSLIST and GET_ENGINES: { u32 count; u32 pad; NvP64 list; }.
+            // Only GET_CLASSLIST_V2 has a fixed array of 200 classes.
+            // Serialized GET_CLASSLIST has no embedded list to stage before admission.
+            if cmd == 0x80_0201
+                && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED != 0
+            {
+                return None;
+            }
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
             // The whole list, as stock: a list with a part that is not mapped is refused.
@@ -1463,19 +1478,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if cmd == 0x80_0201 && params.len() == 16 {
-            let count = word(params, 0);
-            let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 200 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 4 * count as usize,
-            });
-        }
-        if cmd == 0x80_1b01 && params.len() == 16 {
+        if cmd == crate::rmapi::gpu::CMD_MSENC_GET_CAPS && params.len() == 16 {
             let len = word(params, 0);
             let ptr = quad(params, 8);
-            return (len != 0 && len <= 64 && ptr != 0).then_some(Nested {
+            // R580 copies a short table before the converter checks its exact size.
+            let max = match crate::rmapi::abi::current() {
+                crate::rmapi::abi::Abi::R580 => crate::rmapi::gpu::MSENC_CAPS_TBL_SIZE as u32,
+                crate::rmapi::abi::Abi::Gmc => 64,
+            };
+            return (len != 0 && len <= max && ptr != 0).then_some(Nested {
                 input: ptr,
                 output: ptr,
                 len: len as usize,
@@ -1483,13 +1494,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         // 0x0080_1c01 NV0080_CTRL_CMD_NVDEC_GET_CAPS (`_nv012973rm`, 24 B):
         // { u32 capsTblSize @ 0, u32 pad @ 4, NvP64 capsTbl @ 8, u32 instanceId @ 16 }.
-        if cmd == 0x80_1c01 && params.len() == 24 {
-            let len = word(params, 0);
+        if cmd == crate::rmapi::caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS && params.len() == 24 {
+            let len = crate::rmapi::providers::nvdec_caps::TABLE_BYTES;
             let ptr = quad(params, 8);
-            return (len == 8 && ptr != 0).then_some(Nested {
+            return (word(params, 0) as usize == len && ptr != 0).then_some(Nested {
                 input: ptr,
                 output: ptr,
-                len: len as usize,
+                len,
             });
         }
         // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: the timestamp entries are copied whole, except
@@ -1532,6 +1543,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine: &mut engine,
             nested: &mut [],
@@ -1556,6 +1568,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os: &mut os,
             engine: &mut engine,
             nested: &mut [],
@@ -1651,6 +1664,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut os,
                 engine: &mut engine,
                 nested: &mut [],
@@ -1732,6 +1746,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -1820,6 +1835,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if copy.client != client || !same_device {
             return status::NOT_SUPPORTED;
         }
+        // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
+        // makes its own shares with an id that a share of the client took.
+        if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
+            return status::OBJECT_NOT_FOUND;
+        }
         let mut children = [0; 2];
         let classes = [
             channel::CLASS_GROUP_CONTEXT,
@@ -1831,17 +1851,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         }
+        let key = source.copy_of.unwrap_or(handle);
         let group = channel::Group {
             handle: copy.handle,
-            copy_of: source.copy_of.or(Some(handle)),
+            copy_of: Some(key),
             error_notifier: 0,
             context: children[0],
             graphics_context: children[1],
+            legacy_shares: None,
             ..source
         };
         if self.classes.channels.groups.insert(group).is_none() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        self.classes.channels.update_ids(client, key);
         status::OK
     }
 
@@ -2376,6 +2399,67 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Resolves the per-space native root for an explicit `native_default_root` VA space after
+    /// the request was validated; records the root on the space so sparse cleanup and teardown
+    /// find it, and replaces `*space_pdb` with it. `client_handle` packs
+    /// `client << 32 | va_space_handle`, and the status is returned by value rather than in a
+    /// `Result`, so the call from `map_memory_dma` uses only registers and its frame stays
+    /// bounded (`tools/check_kernel_module.py`).
+    #[inline(never)]
+    fn reserve_native_space_pdb(
+        &mut self,
+        client_handle: u64,
+        space_pdb: &mut u64,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) -> NvStatus {
+        let client = (client_handle >> 32) as u32;
+        let va_space_handle = client_handle as u32;
+        if *space_pdb != 0
+            || va_space_handle == 0
+            || !self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.native_default_root)
+        {
+            return status::OK;
+        }
+        let space_gpu = self
+            .classes
+            .find(client, va_space_handle)
+            .map(|e| e.gpu_id)
+            .or_else(|| {
+                self.classes
+                    .ancestor_device(client, va_space_handle)
+                    .map(|d| d.gpu_id)
+            })
+            .unwrap_or(0);
+        if space_gpu != 0 && space_gpu != gpu {
+            return status::INVALID_ARGUMENT;
+        }
+        // An explicit space entry always has its own `space_id`, so the device-default
+        // fallback of `resolve_space_id` cannot apply here.
+        let space_id = self.classes.space_id_of(client, va_space_handle);
+        match engine.native_space_pdb(space_gpu, space_id) {
+            Ok(Some(pdb)) => {
+                let _ = self.classes.set_split_vas_directory(
+                    client,
+                    va_space_handle,
+                    Some(PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    }),
+                );
+                *space_pdb = pdb;
+                status::OK
+            }
+            // Never fall back to the shared default root for an explicit native space.
+            Ok(None) => status::NOT_SUPPORTED,
+            Err(st) => st,
+        }
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
@@ -2444,12 +2528,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind, sparse),
                 _ => (0, None, 0, false),
             };
-        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
-            client,
-            va_space_handle,
-            dev_handle,
-            dma,
-        ) {
+        let (space_dir_gpu, mut space_pdb) = match self
+            .classes
+            .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
+        {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
             Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
             Ok(None) => (0, 0),
@@ -2561,6 +2643,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             )
         {
             return status::INVALID_ARGUMENT;
+        }
+        // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
+        // root page directory in VRAM instead of sharing the GPU default root, so two clients
+        // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
+        // before any VA accounting so records key `(gpu, space_pdb)` per space.
+        let st = self.reserve_native_space_pdb(
+            ((client as u64) << 32) | va_space_handle as u64,
+            &mut space_pdb,
+            gpu,
+            engine,
+        );
+        if st != status::OK {
+            return st;
         }
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
         // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
@@ -2824,6 +2919,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = crate::rmapi::gpu::Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -3047,6 +3143,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes
                     .unpin_and_release_backing(os, engine, rec.phys_gpu, rec.phys_size, b);
             }
+            // The consumed DMA record can be the last reference to a deferred native root.
+            self.classes.retry_pending_native_root_releases(engine);
             return;
         }
         let existing_live = self
@@ -3173,6 +3271,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .ok_or(status::NO_MEMORY)?;
         if !self.classes.memory.pin_export(phys_gpu, phys_backing) {
             self.classes.discard_unconfirmed_dma_map(slot);
+            // The discarded cleanup record can be the last reference to a deferred native root.
+            self.classes.retry_pending_native_root_releases(engine);
             return Err(status::NO_MEMORY);
         }
         Ok(MemMapperMapPin { slot, phys_size })
@@ -3189,6 +3289,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.classes.discard_unconfirmed_dma_map(pin.slot);
         self.classes
             .unpin_and_release_backing(os, engine, gpu, pin.phys_size, backing);
+        // The discarded cleanup record can be the last reference to a deferred native root.
+        self.classes.retry_pending_native_root_releases(engine);
     }
 
     /// Completes a checked MAP and transfers the pin if rollback remains unconfirmed.
@@ -3204,6 +3306,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Err((_, touched, false)) = outcome {
             self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
         } else {
+            if outcome.is_ok() {
+                // Neither a pin nor a record tells eviction of these entries (stock divergence SD-243).
+                let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
+                self.classes.memory.keep_in_place(gpu, backing);
+            }
             self.release_mem_mapper_map_pin(os, engine, pin);
         }
         super::mem_mapper::classify_mm_map_result(
@@ -3244,6 +3351,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine: if hardware_quiesced {
                 &mut inactive
@@ -3301,6 +3409,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Backing::UserPages {
                 pages,
                 gpu_cacheable,
+                pte_kind,
                 ..
             } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
@@ -3309,7 +3418,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     plan.kind_override,
                     true,
                     gpu_cacheable,
-                    0,
+                    pte_kind,
                     plan.virt_kind,
                 ) {
                     engine.map_space_sysmem_with_flags(
@@ -3424,6 +3533,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 plan.size,
                 plan.mem.backing,
             );
+            // The consumed DMA record can be the last reference to a deferred native root.
+            self.classes.retry_pending_native_root_releases(engine);
             return map_status;
         }
         // Full-span retirement failed. Because `!failed_unconfirmed` already confirmed the new
@@ -3587,6 +3698,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             plan.size,
                             plan.mem.backing,
                         );
+                        // The consumed DMA record can be the last reference to a deferred
+                        // native root.
+                        self.classes.retry_pending_native_root_releases(engine);
                         return Err(st);
                     }
                     let pending_rec =
@@ -4006,6 +4120,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     );
                 }
             }
+            // The last DMA record of a removed VA space retired: retry releasing its cached
+            // native root now that neither channels nor DMA records hold it.
+            self.classes.retry_pending_native_root_releases(engine);
         }
         status::OK
     }
@@ -4147,6 +4264,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4211,6 +4329,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4335,6 +4454,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4392,6 +4512,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4423,6 +4544,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4512,6 +4634,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4537,6 +4660,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4551,6 +4675,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let mut bound = Bound {
                         classes: &mut self.classes,
                         gpus: &mut self.gpus,
+                        nice: &mut self.gpu_nice,
                         os,
                         engine,
                         nested: &mut [],
@@ -4581,6 +4706,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4597,6 +4723,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4623,6 +4750,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4673,6 +4801,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4787,6 +4916,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4862,6 +4992,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4956,6 +5087,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut *os,
                 engine,
                 nested: &mut [],
@@ -5228,6 +5360,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5251,6 +5384,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5273,11 +5407,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         self.gpu_nice
                             .prune_client_tsgs(client_h, |h| server.object(client_h, h).is_some());
                     }
-                }
-                // A freed client's OS events are purged (`_nv054153rm`).
-                if freed.client && freed.status == status::OK {
-                    self.gpu_nice.remove_client(client_h);
-                    self.classes.events.purge_client(client_h);
                 }
                 freed.status
             }
@@ -5356,6 +5485,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5395,6 +5525,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5649,15 +5780,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             self.handle_pid_control(os, caller, request, params)
         } else {
-            // the only object control whose answer follows the caller's release (`gpu::compute_policy_config`)
-            let userspace_major = if request.cmd == crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY {
-                self.negotiated_major(file_owner)
-            } else {
-                None
+            // NVDEC uses explicit file versions only. An unnegotiated file stays on the legacy path.
+            let userspace_major = match request.cmd {
+                crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY => self.negotiated_major(file_owner),
+                crate::rmapi::caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS => {
+                    self.explicit_major_for(file_owner, caller.owner)
+                }
+                _ => None,
             };
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested,
@@ -5702,8 +5836,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(q) => q,
                     Err(st) => return st,
                 };
-                let mut count = 0usize;
-                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5718,26 +5850,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     .is_some_and(|obj| obj.class == class)
                         }
                         pi::PidQuery::MpsCompute => {
-                            entry.kind == Kind::Subdevice
-                                && self
-                                    .classes
-                                    .entries()
-                                    .any(|e| e.client == entry.client && e.kind == Kind::MpsCompute)
+                            entry.kind == Kind::Device
+                                && self.classes.client_has_mps_compute(entry.client)
                         }
                         pi::PidQuery::Nothing => false,
                     };
                     if holds {
-                        // Stock lists a process in the caller's PID namespace only, by
-                        // its PID there (`_gpuConvertPid`); 0 (not visible) is skipped.
-                        let pid =
-                            os.caller_ns_pid(self.server.client_pid(entry.client).unwrap_or(0));
-                        count = pi::pids_add(params, count, pid);
-                        if count == pi::GET_PIDS_MAX {
-                            break;
-                        }
+                        self.server.mark_pid_client(entry.client, None);
                     }
                 }
-                pi::pids_finish(params, count);
+                self.server
+                    .finish_pid_query(params, |pid| os.caller_ns_pid(pid));
                 status::OK
             }
             pi::CMD_GET_PID_INFO => {
@@ -6305,7 +6428,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         client: u32,
         object: u32,
     ) {
-        self.gpu_nice.remove_object(client, object);
         if self.server.resource_meta(client, object).is_some() {
             if let Some(owner) = self.server.client_owner(client) {
                 let caller = Caller {
@@ -6318,14 +6440,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
                 };
                 let _ = self.server.free(&caller, client, object, &mut bound);
+                // Not before: a group that goes on under another handle takes its record along.
+                self.gpu_nice.remove_object(client, object);
                 return;
             }
         }
+        self.gpu_nice.remove_object(client, object);
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
             self.classes.release_backing_if_unreferenced(
@@ -6396,6 +6522,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             pages: token,
             writable: true,
             gpu_cacheable: false,
+            pte_kind: 0,
         };
         self.register_external(
             client,
@@ -6550,7 +6677,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         exp: &ExportedObject,
     ) {
         if exp.space_export_id != 0 {
-            classes.release_exported_space(exp.space_export_id);
+            classes.release_exported_space_with_engine(
+                exp.space_export_id,
+                exp.entry.gpu_id,
+                engine,
+            );
         }
         if let Some((c, h)) = exp.rusd_ref {
             classes.rusd.remove_object(c, h);
@@ -6754,6 +6885,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut no_os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -6774,6 +6906,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os: &mut no_os,
                     engine: &mut no_eng,
                     nested: &mut [],
@@ -6805,6 +6938,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os: &mut no_os,
                     engine: &mut no_eng,
                     nested: &mut [],
@@ -6827,6 +6961,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut no_os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -7196,6 +7331,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -7222,6 +7358,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -7371,17 +7508,79 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             })
     }
 
-    /// Reads the NVENC flags of the VBIOS again for a GV100 whose earlier PROM read failed.
-    /// `rd32` reads one BAR0 word of the GPU behind `minor`.
+    /// Reads the BIT `'B'` v2 video-capability flags of the VBIOS from PROM during initial GPU
+    /// setup for pre-GSP GPUs with NVDEC (`GM107`, `GM200..GM206`, `GP100..GP108`, `GV100`), or
+    /// retries after an earlier PROM read failure. Once a PROM read succeeds (even if the VBIOS
+    /// has no BIT `'B'` v2 token), subsequent calls do not touch PROM; `GM108` and Turing+ GSP-RM
+    /// GPUs never touch PROM. `rd32` reads one BAR0 word of the GPU behind `minor`.
     pub fn gpu_attach_prom(&mut self, minor: u32, rd32: impl FnMut(u64) -> Option<u32>) {
         if let Some(facts) = self
             .gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
-            .filter(|facts| facts.vbios_nvenc_flags_failed)
+            .filter(|facts| {
+                facts.vbios_nvenc_flags_failed
+                    || (facts.has_nvdec_engine()
+                        && !facts.vbios_nvenc_flags_probed
+                        && facts.vbios_nvenc_flags.is_none())
+            })
         {
             facts.read_vbios_nvenc_flags(rd32);
         }
+    }
+
+    /// Decodes VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) from PROM for `minor`
+    /// during GPU setup so `0x2080b205` serves the table without manual field assignment.
+    /// Clears any stale `VbiosTableRef` handle on `GpuFacts` and fails closed on read/format error.
+    pub fn gpu_attach_volt_devices(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_volt_devices = None;
+        }
+        self.gpus.refresh_volt_devices(gpu_id, pri, rd32)
+    }
+
+    /// Decodes VBIOS Power Sensors Table 2.0 (`BIT 'P'` slot `0x28`) from PROM for `minor`
+    /// during GPU setup so `0x2080a610` serves the table without manual field assignment.
+    /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.
+    pub fn gpu_attach_pwr_devices(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_pwr_devices = None;
+        }
+        self.gpus.refresh_pwr_devices(gpu_id, pri, rd32)
+    }
+
+    /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) from PROM for `minor`
+    /// during GPU setup so `0x2080b209` serves the table without manual field assignment.
+    /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.
+    pub fn gpu_attach_volt_policies(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_volt_policies = None;
+        }
+        self.gpus.refresh_volt_policies(gpu_id, pri, rd32)
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
@@ -7415,6 +7614,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 fuse: values[1],
             });
         }
+        facts.attach_regs_attempted = true;
         let vgx_fuse = values[ATTACH_VGX_FUSE];
         if !failed(vgx_fuse) {
             facts.vgx_fuse_read = true;
@@ -7423,8 +7623,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 && vgx_fuse & 1 != 0;
         }
         let nvenc = [values[ATTACH_NVENC], values[ATTACH_NVENC + 1]];
-        if facts.is_gv100() && !failed(nvenc[0]) && !failed(nvenc[1]) {
-            facts.nvenc_caps_words = Some(nvenc);
+        if facts.has_nvenc_engine()
+            && !failed(nvenc[0])
+            && (!facts.has_nvenc_strap_bits() || !failed(nvenc[1]))
+        {
+            let strap = if facts.has_nvenc_strap_bits() {
+                nvenc[1]
+            } else {
+                0
+            };
+            facts.nvenc_caps_words = Some([nvenc[0], strap]);
         }
         // A failed word only takes brand bits away, so what an earlier read gave stays.
         facts.brand_caps |= if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
@@ -7691,6 +7899,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut *os,
                 engine: &mut *engine,
                 nested: &mut [],
@@ -7716,6 +7925,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -8207,11 +8417,16 @@ mod version_negotiation_tests {
         );
         assert!(node.userspace_from_r620_for(r620_fd, r580_fd));
         assert!(!node.userspace_from_r620_for(r580_fd, r620_fd));
+        assert_eq!(node.explicit_major_for(r620_fd, r580_fd), Some(620));
+        assert_eq!(node.explicit_major_for(r580_fd, r620_fd), Some(580));
         // an issuing fd that never negotiated takes its registered target's version
         assert!(node.userspace_from_r620_for(quiet_fd, r620_fd));
         assert!(!node.userspace_from_r620_for(quiet_fd, r580_fd));
+        assert_eq!(node.explicit_major_for(quiet_fd, r620_fd), Some(620));
+        assert_eq!(node.explicit_major_for(quiet_fd, r580_fd), Some(580));
         // and with no negotiation anywhere it is not R620, while the advertised version is
         assert_eq!(node.negotiated_major(quiet_fd), Some(620));
+        assert_eq!(node.explicit_major_for(quiet_fd, quiet_fd), None);
         assert!(!node.userspace_from_r620_for(quiet_fd, quiet_fd));
     }
 
@@ -9548,7 +9763,15 @@ mod version_negotiation_tests {
     }
 
     fn descriptor_allocation(node: &mut ControlNode<0, 0>, owner: u64) -> (Call, [u8; 0x38]) {
-        node.gpus.add(ga102_gpu()).unwrap();
+        descriptor_allocation_on(node, owner, ga102_gpu())
+    }
+
+    fn descriptor_allocation_on(
+        node: &mut ControlNode<0, 0>,
+        owner: u64,
+        gpu: system::Gpu,
+    ) -> (Call, [u8; 0x38]) {
+        node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
         let client = 0xc1d0_0001;
         let memory = 0x5c00_0071;
@@ -9646,6 +9869,7 @@ mod version_negotiation_tests {
                     pages: DESCRIPTOR_TOKEN,
                     writable: true,
                     gpu_cacheable: false,
+                    pte_kind: 0,
                 })
             )
         );
@@ -9729,70 +9953,102 @@ mod version_negotiation_tests {
         assert_eq!(os.pin_calls, 0);
     }
 
+    fn check_host_va_import(
+        gpu: system::Gpu,
+        alloc_type: u32,
+        layout: u32,
+        expected: u8,
+        fail: bool,
+    ) {
+        let mut node = ControlNode::<0, 0>::new();
+        let (mut call, orig) = descriptor_allocation_on(&mut node, 0x1001, gpu);
+        call.escape = escape::RM_VID_HEAP_CONTROL;
+        call.control_node = true;
+        let mut top = [0u8; 0xb8];
+        top[..8].copy_from_slice(&orig[..8]);
+        set_word(&mut top, 8, 27);
+        set_word(&mut top, 0x28, word(&orig, 8));
+        set_word(&mut top, 0x2c, alloc_type);
+        set_word(&mut top, 0x30, 0x400d);
+        set_word(&mut top, 0x34, 0xaa80_0000 | layout);
+        set_word(&mut top, 0x38, 4);
+        set_quad(&mut top, 0x40, DESCRIPTOR_ADDRESS);
+        set_quad(&mut top, 0x48, DESCRIPTOR_PAGES * memory::PAGE_4K - 1);
+        let mut slot = pre_pin();
+        let mut os = TrackOs::default();
+        let mut bad = top;
+        set_word(&mut bad, 0x50, 1);
+        assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
+        set_quad(&mut bad, 0x48, u64::MAX);
+        set_word(&mut bad, 0x50, 0);
+        assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
+        assert!(memory::os_desc_prepin(call.escape, &top[..0x50]).is_none());
+        assert!(memory::os_desc_prepin(call.escape, &top[..0xb7]).is_none());
+        let mut oversized = [0u8; 0xb9];
+        oversized[..top.len()].copy_from_slice(&top);
+        assert!(memory::os_desc_prepin(call.escape, &oversized).is_none());
+        assert!(memory::os_desc_prepin(call.escape, &top).is_some());
+        if fail {
+            set_word(&mut top, 4, 0xdead);
+        }
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut os,
+                &mut NoEngine,
+                &call,
+                call.caller.owner,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                Some(&mut slot),
+            ),
+            0
+        );
+        assert!(slot.taken);
+        assert_eq!(word(&top, 0x14) != 0, fail);
+        assert_eq!(os.unlocked_len, usize::from(fail));
+        assert_eq!(slot.created_id == 0, fail);
+        if !fail {
+            let client = word(&top, 0);
+            let handle = word(&top, 0x28);
+            node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id + 1);
+            let backing = node.classes.memory.find(client, handle).unwrap().backing;
+            assert!(matches!(backing, Backing::UserPages { pte_kind, .. } if pte_kind == expected));
+            assert_eq!(os.unlocked_len, 0);
+            for _ in 0..2 {
+                node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id);
+            }
+            assert!(node.classes.memory.find(client, handle).is_none());
+            assert!(node.server.resource_meta(client, handle).is_none());
+            assert_eq!(os.unlocked_len, 1);
+        }
+    }
+
     #[test]
     fn nvos32_import_host_va() {
         for fail in [false, true] {
-            let mut node = ControlNode::<0, 0>::new();
-            let (mut call, orig) = descriptor_allocation(&mut node, 0x1001);
-            call.escape = escape::RM_VID_HEAP_CONTROL;
-            call.control_node = true;
-            let mut top = [0u8; 0xb8];
-            top[..8].copy_from_slice(&orig[..8]);
-            set_word(&mut top, 8, 27);
-            set_word(&mut top, 0x28, word(&orig, 8));
-            set_word(&mut top, 0x30, 0x400d);
-            set_word(&mut top, 0x34, 0xaa80_0000);
-            set_word(&mut top, 0x38, 4);
-            set_quad(&mut top, 0x40, DESCRIPTOR_ADDRESS);
-            set_quad(&mut top, 0x48, DESCRIPTOR_PAGES * memory::PAGE_4K - 1);
-            let mut slot = pre_pin();
-            let mut os = TrackOs::default();
-            let mut bad = top;
-            set_word(&mut bad, 0x50, 1);
-            assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
-            set_quad(&mut bad, 0x48, u64::MAX);
-            set_word(&mut bad, 0x50, 0);
-            assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
-            assert!(memory::os_desc_prepin(call.escape, &top[..0x50]).is_none());
-            assert!(memory::os_desc_prepin(call.escape, &top[..0xb7]).is_none());
-            let mut oversized = [0u8; 0xb9];
-            oversized[..top.len()].copy_from_slice(&top);
-            assert!(memory::os_desc_prepin(call.escape, &oversized).is_none());
-            assert!(memory::os_desc_prepin(call.escape, &top).is_some());
-            if fail {
-                set_word(&mut top, 4, 0xdead);
-            }
-            assert_eq!(
-                node.execute_full_with_file_owner(
-                    &mut os,
-                    &mut NoEngine,
-                    &call,
-                    call.caller.owner,
-                    &mut top,
-                    &mut [],
-                    &mut [],
-                    &mut UserWrites::default(),
-                    Some(&mut slot),
-                ),
-                0
-            );
-            assert!(slot.taken);
-            assert_eq!(word(&top, 0x14) != 0, fail);
-            assert_eq!(os.unlocked_len, usize::from(fail));
-            assert_eq!(slot.created_id == 0, fail);
-            if !fail {
-                let client = word(&top, 0);
-                let handle = word(&top, 0x28);
-                node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id + 1);
-                assert!(node.classes.memory.find(client, handle).is_some());
-                assert_eq!(os.unlocked_len, 0);
-                for _ in 0..2 {
-                    node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id);
-                }
-                assert!(node.classes.memory.find(client, handle).is_none());
-                assert!(node.server.resource_meta(client, handle).is_none());
-                assert_eq!(os.unlocked_len, 1);
-            }
+            check_host_va_import(ga102_gpu(), 0, 0, 0, fail);
+        }
+    }
+
+    #[test]
+    fn nvos32_import_host_va_retains_depth_and_stencil_layouts() {
+        const BLOCK_LINEAR: u32 = 2 << 16;
+        for (boot, pci) in [
+            (0x1620_00a1, 0x1e30_10de),
+            (0x1720_00a1, 0x2204_10de),
+            (0x1920_00a1, 0x2684_10de),
+        ] {
+            let gpu = || {
+                let mut gpu = ga102_gpu();
+                gpu.card.pci_info.device_id = (pci >> 16) as u16;
+                gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(boot, pci, 0, 0xa1));
+                gpu
+            };
+            check_host_va_import(gpu(), 16, BLOCK_LINEAR | 1, 2, false); // S8
+            check_host_va_import(gpu(), 1, BLOCK_LINEAR | 2 | (7 << 19), 1, false); // Z16
+            check_host_va_import(gpu(), 0, 0, 0, false);
         }
     }
 

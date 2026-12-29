@@ -24,6 +24,8 @@ use crate::gpu::gsp_boot::{riscv_reg, GspFirmwareChipFamily};
 use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
 use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
 
+pub use super::ga10x_gsp_rpc::*;
+
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     matches!(
         family,
@@ -480,6 +482,11 @@ pub struct InternalVramSpec {
     pub gr_ctx_bytes: u64,
     pub bar1_pt_bytes: u64,
     pub has_display: bool,
+    /// The stock CPU-RM's reserved heap for this GPU (`memmgrCalcReservedFbSpaceHal_GM107`,
+    /// [`crate::gpu::fb_heap_gmc::reserved_heap`]) where it is modeled, else 0. When set, it is the headroom of a pool
+    /// sized for the default number of context sets: the kernel-side area then withholds what stock withholds, and
+    /// contexts past it take lent client-heap chunks (stock divergences SD-177, SD-102).
+    pub stock_reserved_heap: u64,
 }
 
 /// Partition of `[heap_base, heap_limit]` into the kernel-side internal pool `[int_floor, int_top)`
@@ -511,7 +518,11 @@ impl InternalVramPlan {
 /// - `fixed = align_up(gr_global_bytes, 4 KiB) + floor_pad + align_up(bar1_pt_bytes, 4 KiB)`
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
 /// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)`, `slots` = 128 with a
-///   display and the whole heap behind BAR1, else 40 (heuristic sizing
+///   display and the whole heap behind BAR1, else 40; in that second case `stock_reserved_heap` instead, where set
+///   (clamped the same way), so that the area is what the stock CPU-RM withholds. A desktop keeps the 128-slot
+///   formula even then: the area also holds every client's page tables, instance blocks and USERD, which stock places
+///   anywhere in the heap and which cannot use a lent client-heap chunk (SD-102), and a desktop's many graphics
+///   clients fill stock's reserve with them (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
 ///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
@@ -533,9 +544,10 @@ impl InternalVramPlan {
 /// Returns `None` if the heap is malformed, overflows, cannot leave at least `internal_bytes`
 /// of physical client VRAM, or `vram_limit_mb` clamps below `client_base`.
 ///
-/// On the measured RTX 3090 the pool exceeds the stock CPU-RM's reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`
-/// budgets 39 MiB for contexts). This accounts for part of the observed `HEAP_FREE` and Vulkan budget gap
-/// (stock divergence SD-177).
+/// On the measured RTX 3090 the pool sized by context sets (126 MiB) exceeded the stock CPU-RM's reserved heap
+/// (`memmgrCalcReservedFbSpaceHal_GM107`, 94.25 MiB: 39 MiB for contexts and CeUtils, page tables for the whole heap);
+/// with `stock_reserved_heap` it is that heap plus what only the area holds (GR global buffers, BAR1 tables, display,
+/// margin), 106 MiB, and contexts past it take lent chunks (stock divergences SD-177, SD-102).
 pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<InternalVramPlan> {
     const MIB: u64 = 1 << 20;
     const PAGE_2M: u64 = 2 * MIB;
@@ -597,16 +609,22 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
         return None;
     };
 
-    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool.
+    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool. A desktop
+    // keeps it even with a model of stock's reserved heap: lent client-heap chunks take only context buffers (SD-102),
+    // and its graphics clients' page tables, instance blocks and USERD alone outgrow stock's reserve (48 `vkcube` on an
+    // 8 GiB AD107 laptop: the 102 MiB reserve filled, page-table pages were refused and the compositor faulted).
     let ctx_slots = if spec.has_display && spec.bar1_usable >= align_down(heap_end, PAGE_2M) {
         GR_CTX_DESKTOP_SLOTS
     } else {
         GR_CTX_HEADROOM_SLOTS
     };
-    let raw_headroom = spec
-        .gr_ctx_bytes
-        .saturating_mul(ctx_slots)
-        .saturating_add(heap / 512);
+    let raw_headroom = if ctx_slots == GR_CTX_HEADROOM_SLOTS && spec.stock_reserved_heap != 0 {
+        spec.stock_reserved_heap
+    } else {
+        spec.gr_ctx_bytes
+            .saturating_mul(ctx_slots)
+            .saturating_add(heap / 512)
+    };
     let headroom = if raw_headroom < MIN_HEADROOM_BYTES {
         MIN_HEADROOM_BYTES
     } else if raw_headroom > MAX_HEADROOM_BYTES {
@@ -2354,6 +2372,67 @@ pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
+/// Parses a `GET_GSP_STATIC_INFO` (`GspStaticConfigInfo`, `0x700` bytes) reply into [`StaticInfo`].
+pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
+    parse_static_info_for_zero_fb(b, false)
+}
+
+/// Like [`parse_static_info`], but allows `fb_length == 0` with zero unprotected FB regions
+/// on `ZERO_FB` Blackwell SoCs (`GB10B`/`GB20B`/`GB20C`), where internal allocations live in
+/// coherent system memory instead of a discrete VRAM heap.
+pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<StaticInfo> {
+    use static_info::*;
+    span(b, 0, BYTES)?;
+    let mut s = StaticInfo {
+        fb_length: rd64(b, FB_LENGTH)?,
+        bar1_pde: rd64(b, BAR1_PDE)?,
+        bar2_pde: rd64(b, BAR2_PDE)?,
+        split_vas: rd8(b, SPLIT_VAS)? != 0,
+        is_mobile: rd8(b, IS_MOBILE)? != 0,
+        gcx: GcxSupport {
+            gc6_rtd3: rd8(b, GC6_RTD3)? != 0,
+            gcoff_rtd3: rd8(b, GCOFF_RTD3)? != 0,
+            gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
+        },
+        mig_supported: rd8(b, MIG_SUPPORTED)? != 0,
+        client: rd32(b, INTERNAL_CLIENT)?,
+        device: rd32(b, INTERNAL_DEVICE)?,
+        subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
+        engine_caps: [
+            rd32(b, ENGINE_CAPS)?,
+            rd32(b, ENGINE_CAPS + 4)?,
+            rd32(b, ENGINE_CAPS + 8)?,
+        ],
+        ..StaticInfo::default()
+    };
+    let glen = rd32(b, GID + 8)? as usize;
+    let data = span(b, GID + 12, 256)?;
+    s.uuid = decode_gid_uuid(glen, data);
+    let regions = (rd32(b, FB_REGIONS)? as usize).min(16);
+    let mut best = 0u64;
+    for i in 0..regions {
+        let e = FB_REGIONS + 8 + i * FB_REGION_BYTES;
+        let (base, limit, reserved) = (rd64(b, e)?, rd64(b, e + 8)?, rd64(b, e + 16)?);
+        let protected = rd8(b, e + 0x1e)? != 0;
+        s.pma
+            .add_region(base, limit, reserved, protected)
+            .ok_or(Error::BadLayout)?;
+        if protected || limit <= base {
+            continue;
+        }
+        let len = (limit - base).checked_add(1).ok_or(Error::BadLayout)?;
+        if len > reserved && len - reserved > best {
+            best = len - reserved;
+            s.heap_base = base;
+            s.heap_limit = limit - reserved;
+        }
+    }
+    if best == 0 && !(zero_fb_allowed && s.fb_length == 0) {
+        return Err(Error::NotFound);
+    }
+    Ok(s)
+}
+
 /// `BUSINFO` (`g_chipset_nvoc.h:220-227`): PCI IDs of first host bridge (`+0x8a`) and chipset (`+0x94`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BusInfo {
@@ -2432,6 +2511,56 @@ impl Default for SystemInfo {
             is_passthru: false,
             link_cap: 0,
             host_page_size: 0,
+        }
+    }
+}
+
+pub use super::ga10x_gsp_boot::*;
+
+impl SystemInfo {
+    /// Applies PCIe chipset/bridge quirks (`clFindFHBAndGetChipsetInfoIndex` / `clSyncWithGsp`).
+    pub fn set_pcie_chipset(
+        &mut self,
+        upstream_l1: bool,
+        upstream_ltr: bool,
+        l1ss_control: u32,
+        mut bridge_subsystem: impl FnMut(u16, u16) -> Option<(u16, u16)>,
+    ) {
+        self.cl_pdb_properties =
+            1 | (u64::from(upstream_l1) << 13) | (u64::from(upstream_ltr) << 27);
+        self.chipset_l1ss_enable = l1ss_control;
+        let host = self.fhb_bus_info;
+        self.chipset_id_info = BusInfo {
+            revision_id: 0,
+            ..host
+        };
+        self.chipset = 0;
+        if host.vendor_id != 0x1022 {
+            return;
+        }
+        const ASPM_POR: u64 = 1 << 7;
+        const L1_DISABLED: u64 = 1 << 9;
+        const WAR_4802761: u64 = 1 << 10;
+        const WAR_AMD_5107271: u64 = 1 << 37;
+        for (device_id, chipset, flags) in [
+            (0x9601, 0x1041, ASPM_POR),
+            (0x9600, 0x1038, ASPM_POR | L1_DISABLED),
+            (0x790e, 0x1042, ASPM_POR | WAR_AMD_5107271),
+            (0x14d8, 0x106a, WAR_4802761),
+        ] {
+            if let Some((subvendor_id, subdevice_id)) = bridge_subsystem(host.vendor_id, device_id)
+            {
+                self.chipset_id_info = BusInfo {
+                    device_id,
+                    vendor_id: host.vendor_id,
+                    subdevice_id,
+                    subvendor_id,
+                    revision_id: 0,
+                };
+                self.chipset = chipset;
+                self.cl_pdb_properties |= flags;
+                break;
+            }
         }
     }
 }

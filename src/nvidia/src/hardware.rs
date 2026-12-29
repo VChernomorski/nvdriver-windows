@@ -437,6 +437,13 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
+    // The 12 GB card (GA102). Stock 621.47 names it "NVIDIA GeForce RTX 3080" (read by Horizon82 on 1043:886b).
+    p(
+        0x220a,
+        "NVIDIA GeForce RTX 3080",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     p(
         0x2216,
         "NVIDIA GeForce RTX 3080",
@@ -520,6 +527,12 @@ pub const PRODUCTS: &[Product] = &[
     p(
         0x24c9,
         "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x24dd,
+        "NVIDIA GeForce RTX 3070 Laptop GPU",
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
@@ -855,12 +868,6 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
-        0x220a,
-        "NVIDIA CMP 70HX (GA104 Unlocked)",
-        ArchFamily::Ampere,
-        Route::BothGsp,
-    ),
-    p(
         0x220c,
         "NVIDIA CMP 70HX (GA104 Unlocked)",
         ArchFamily::Ampere,
@@ -1033,6 +1040,12 @@ mod tests {
         assert_eq!(rtx5090.family, ArchFamily::Blackwell2);
         assert_eq!(rtx5090.route, Route::FirmwarePolicy);
 
+        // GA102 with 12 GB, identity as read from a live card with stock 621.47 (10de:220a)
+        let ga102_12g = admit_pci_device(0x10de, 0x220a).expect("RTX 3080 12 GB must be admitted");
+        assert_eq!(ga102_12g.name, "NVIDIA GeForce RTX 3080");
+        assert_eq!(ga102_12g.family, ArchFamily::Ampere);
+        assert_eq!(ga102_12g.route, Route::BothGsp);
+
         // GA104, identity as read from a live card (reports/rtx3070ti-ga104-vfio-2026-12-22.md)
         let rtx3070ti = admit_pci_device(0x10de, 0x2482).expect("RTX 3070 Ti must be admitted");
         assert_eq!(rtx3070ti.name, "NVIDIA GeForce RTX 3070 Ti");
@@ -1044,6 +1057,11 @@ mod tests {
             (0x2208, "NVIDIA GeForce RTX 3080 Ti", ArchFamily::Ampere),
             (0x2482, "NVIDIA GeForce RTX 3070 Ti", ArchFamily::Ampere),
             (0x2486, "NVIDIA GeForce RTX 3060 Ti", ArchFamily::Ampere),
+            (
+                0x24dd,
+                "NVIDIA GeForce RTX 3070 Laptop GPU",
+                ArchFamily::Ampere,
+            ),
             (0x2504, "NVIDIA GeForce RTX 3060", ArchFamily::Ampere),
             (0x2507, "NVIDIA GeForce RTX 3050", ArchFamily::Ampere),
             (0x2705, "NVIDIA GeForce RTX 4070 Ti SUPER", ArchFamily::Ada),
